@@ -3860,6 +3860,13 @@ func runServe(cmd *cobra.Command, args []string) {
 
 		httpSrv = server.NewHTTPServerWithCORS(loomService, httpAddr, addr, logger, corsConfig)
 
+		// Wire the shared HITL stored-request store so held approvals can be
+		// answered over HTTP (POST /v1/human-requests/{id}:respond) — the
+		// same store `looms hitl` and contact_human share.
+		if hitlStore != nil {
+			httpSrv.SetHumanRequestStore(hitlStore)
+		}
+
 		// Wire UI apps to HTTP endpoint for browser access
 		if uiRegistry != nil && uiRegistry.Count() > 0 {
 			httpSrv.SetAppHTMLProvider(uiRegistry)

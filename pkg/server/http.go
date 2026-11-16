@@ -21,6 +21,7 @@ import (
 
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/shuttle"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -68,6 +69,7 @@ type HTTPServer struct {
 	grpcAddr        string
 	corsConfig      CORSConfig
 	appHTMLProvider AppHTMLProvider
+	hitlStore       shuttle.HumanRequestStore
 }
 
 // NewHTTPServer creates an HTTP server that proxies to gRPC
@@ -101,6 +103,14 @@ func (h *HTTPServer) SetAppHTMLProvider(p AppHTMLProvider) {
 	h.appHTMLProvider = p
 }
 
+// SetHumanRequestStore wires the shared HITL stored-request store so the
+// HTTP surface can answer held requests (approvals) — the same store the
+// `looms hitl` CLI and the contact_human tool share. Must be called before
+// Start(); not safe for concurrent use.
+func (h *HTTPServer) SetHumanRequestStore(store shuttle.HumanRequestStore) {
+	h.hitlStore = store
+}
+
 // Start starts the HTTP server
 func (h *HTTPServer) Start(ctx context.Context) error {
 	// Create gRPC-gateway mux
@@ -113,6 +123,17 @@ func (h *HTTPServer) Start(ctx context.Context) error {
 	err := loomv1.RegisterLoomServiceHandlerFromEndpoint(ctx, mux, h.grpcAddr, opts)
 	if err != nil {
 		return fmt.Errorf("failed to register gateway: %w", err)
+	}
+
+	// TaskService (boards/tasks) and SkillsImportService carry
+	// google.api.http annotations and are served over gRPC; register them
+	// on the HTTP gateway too so HTTP-only clients (the IDE) can reach
+	// them. Their gRPC servers are registered in cmd_serve.go.
+	if err := loomv1.RegisterTaskServiceHandlerFromEndpoint(ctx, mux, h.grpcAddr, opts); err != nil {
+		return fmt.Errorf("failed to register task gateway: %w", err)
+	}
+	if err := loomv1.RegisterSkillsImportServiceHandlerFromEndpoint(ctx, mux, h.grpcAddr, opts); err != nil {
+		return fmt.Errorf("failed to register skills gateway: %w", err)
 	}
 
 	// Create root mux with custom handlers
@@ -131,6 +152,11 @@ func (h *HTTPServer) Start(ctx context.Context) error {
 
 	// SSE endpoint for streaming (custom handler)
 	rootMux.HandleFunc("/v1/weave:stream", h.handleStreamWeaveSSE)
+
+	// Stored HITL requests (approval holds): the answer interface, sharing
+	// the `looms hitl respond` semantics. The legacy clarification map is a
+	// different store and must not receive these (QC-07).
+	rootMux.HandleFunc("/v1/human-requests/", h.handleHumanRequestRespond)
 
 	// UI Apps browser endpoint
 	if h.appHTMLProvider != nil {
@@ -310,6 +336,68 @@ func (h *HTTPServer) handleOpenAPISpec(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(spec)
+}
+
+// handleHumanRequestRespond answers a stored HITL request (approval hold).
+// POST /v1/human-requests/{request_id}:respond with a JSON body
+// {"status": "approved"|"rejected"|"responded", "response": "…"}.
+// Mirrors `looms hitl respond`: the status vocabulary is validated
+// verbatim, PARKED turns are refused (their decision must go through the
+// agent's ResumeChat entry point), and success is judged by reading the
+// row back — never by the write returning nil.
+func (h *HTTPServer) handleHumanRequestRespond(w http.ResponseWriter, r *http.Request) {
+	if h.hitlStore == nil {
+		http.Error(w, "The HITL request store is not available on this server.", http.StatusNotImplemented)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/v1/human-requests/")
+	requestID, ok := strings.CutSuffix(path, ":respond")
+	if !ok || requestID == "" {
+		http.Error(w, "Expected /v1/human-requests/{request_id}:respond", http.StatusBadRequest)
+		return
+	}
+	var body struct {
+		Status   string `json:"status"`
+		Response string `json:"response"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, fmt.Sprintf("Invalid request: %v", err), http.StatusBadRequest)
+		return
+	}
+	switch body.Status {
+	case "approved", "rejected", "responded":
+	default:
+		http.Error(w, `invalid status (must be approved, rejected, or responded)`, http.StatusBadRequest)
+		return
+	}
+	ctx := r.Context()
+	before, gerr := h.hitlStore.Get(ctx, requestID)
+	if gerr != nil || before == nil {
+		http.Error(w, "request not found", http.StatusNotFound)
+		return
+	}
+	if before.RequestType == "parked" {
+		http.Error(w, "parked turns must be decided through the agent's ResumeChat entry point, not answered here", http.StatusConflict)
+		return
+	}
+	if err := h.hitlStore.RespondToRequest(ctx, requestID, body.Status, body.Response, "human", nil); err != nil {
+		http.Error(w, fmt.Sprintf("Error responding to request: %v", err), http.StatusInternalServerError)
+		return
+	}
+	after, err := h.hitlStore.Get(ctx, requestID)
+	if err != nil || after == nil {
+		http.Error(w, "The store accepted the write but the row could not be read back.", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"requestId": after.ID,
+		"status":    after.Status,
+	})
 }
 
 // handleStreamWeaveSSE handles SSE streaming for /v1/weave:stream
