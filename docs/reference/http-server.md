@@ -406,6 +406,42 @@ streamWeave('test', '');
 5. **Method Restrictions**: Only allow methods your API uses
 6. **Regular Updates**: Keep Loom updated for security patches
 
+## Stored HITL response endpoint (opt-in)
+
+The HTTP endpoint `POST /v1/human-requests/{request_id}:respond` writes an answer to a
+**pending, non-expired** human-in-the-loop request. Because this handler calls
+the HITL store directly rather than passing through the gRPC authorization
+interceptors, it is **disabled by default**.
+
+To enable it, set `LOOM_HITL_HTTP_TOKEN` in the server process environment to
+a randomly generated secret at least 32 bytes long. Callers must supply
+`Authorization: Bearer <secret>`, and requests must arrive over TLS or through
+a loopback connection (including a same-host reverse proxy terminating TLS).
+Do **not** send the secret over plaintext remote HTTP, commit it to source
+control, embed it in public browser assets, or store it in browser local storage.
+
+```bash
+# Illustrative local-only request after configuring the same token on the server.
+curl --fail-with-body -X POST http://127.0.0.1:8080/v1/human-requests/REQUEST_ID:respond \
+  -H "Authorization: Bearer $LOOM_HITL_HTTP_TOKEN" \
+  -H "Content-Type: application/json" \
+  --data '{"status":"approved","response":"approved after review"}'
+```
+
+The status must be exactly `approved`, `rejected`, or `responded`. Parked
+turns require `ResumeChat` and cannot be answered by a store write. Already
+decided or expired requests return `409 Conflict`. A successful `200`
+means the store was read back and the server verified that this particular
+request's response won the atomic resolution race. The audit field
+`responded_by` records a unique HTTP operation marker, **not** an authenticated
+human identity. The dedicated token grants **operator-level approval authority
+over requests visible to the configured store**; it is not a per-user
+authorization scheme. Keep it out of general client applications.
+
+This endpoint does not accept a Supabase JWT as a substitute for the dedicated
+operator token. A multi-tenant or end-user approval UI needs a separate,
+explicitly reviewed identity and authorization design before being exposed.
+
 ## Related Documentation
 
 - [TLS Configuration](./tls.md) - HTTPS setup
