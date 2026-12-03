@@ -414,7 +414,7 @@ func (l *Ledger) Read(ctx context.Context, principal string, req *loomv1.ReadFee
 	// Carry both the last-seen sequence and the snapshot boundary through
 	// pagination and across an empty refresh.
 	nextCursor := EncodeCursor(lastSeq, snapshot)
-	hasMore := int32(len(events)) == limit && lastSeq < snapshot
+	hasMore := int64(len(events)) == int64(limit) && lastSeq < snapshot
 
 	var firstSeq, lastSeqStr string
 	if len(out) > 0 {
