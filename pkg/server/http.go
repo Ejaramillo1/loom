@@ -122,7 +122,6 @@ func (h *HTTPServer) Start(ctx context.Context) error {
 		return fmt.Errorf("failed to register feed gateway: %w", err)
 	}
 
-
 	// Create root mux with custom handlers
 	rootMux := http.NewServeMux()
 

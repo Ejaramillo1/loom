@@ -51,15 +51,15 @@ var ErrForbidden = errors.New("feed access denied")
 
 // Event is one committed feed event in storage shape.
 type Event struct {
-	Project        string
-	Seq            int64
-	EventID        string
-	ContentHash    string
-	Author         string
-	PrincipalKind  string
-	DelegationID   string
-	RecordedAt     string
-	Envelope       []byte // protojson of the full committed event
+	Project       string
+	Seq           int64
+	EventID       string
+	ContentHash   string
+	Author        string
+	PrincipalKind string
+	DelegationID  string
+	RecordedAt    string
+	Envelope      []byte // protojson of the full committed event
 }
 
 // Receipt is the commit acknowledgment for one append.
