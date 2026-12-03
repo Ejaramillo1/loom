@@ -323,6 +323,30 @@ func TestFeedLedger_Authorization(t *testing.T) {
 	require.ErrorIs(t, ledger.GrantAccess(ctx, "ari", "proj", "mallory", true, true), feed.ErrForbidden)
 }
 
+func TestFeedLedger_GrantAccessOwnerCannotSelfGrant(t *testing.T) {
+	db := migratedDB(t)
+	store := NewFeedStore(db)
+	ledger := feed.NewLedger(store)
+	ctx := context.Background()
+
+	// hilo creates the project and becomes its owner.
+	grant(t, ledger, ctx, "hilo", "proj")
+
+	// An owner granting to themselves must be refused, not silently wipe their
+	// own can_manage (which would leave the project with no manager).
+	require.ErrorIs(t, ledger.GrantAccess(ctx, "hilo", "proj", "hilo", true, true), feed.ErrValidation)
+
+	// The owner's own rights are untouched: read, append and manage all remain.
+	canRead, canAppend, canManage, err := store.ProjectAccess(ctx, "hilo", "proj")
+	require.NoError(t, err)
+	require.True(t, canRead)
+	require.True(t, canAppend)
+	require.True(t, canManage)
+
+	// And manage still works: hilo can still grant ari.
+	require.NoError(t, ledger.GrantAccess(ctx, "hilo", "proj", "ari", true, true))
+}
+
 // injectAppendStore wraps a feed.Store and runs inject once during ReadPage,
 // simulating an event that commits between the snapshot capture (MaxSeq) and
 // the page read.

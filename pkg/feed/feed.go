@@ -179,6 +179,12 @@ func (l *Ledger) GrantAccess(ctx context.Context, principal, project, target str
 		return nil
 	}
 	// Owner: grant/revoke the target's read/append rights (never manage).
+	// Refuse a self-grant: the owner already holds read, append and manage, and
+	// granting to themselves would overwrite their own row with canManage=false,
+	// leaving the project with no manager and no recovery path.
+	if target == principal {
+		return fmt.Errorf("%w: an owner cannot grant access to themselves", ErrValidation)
+	}
 	if err := l.store.GrantProjectAccess(ctx, project, target, canRead, canAppend, false); err != nil {
 		return err
 	}
