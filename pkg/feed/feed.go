@@ -144,6 +144,12 @@ func (l *Ledger) RegisterEvidence(ctx context.Context, principal string, ev Evid
 	if ev.EvidenceID == "" || ev.Project == "" || ev.Version == "" || ev.SHA256 == "" {
 		return fmt.Errorf("%w: evidence_id, project, version and sha256 are required", ErrValidation)
 	}
+	if len(ev.SHA256) != 64 {
+		return fmt.Errorf("%w: sha256 must be a 64-character hex digest", ErrValidation)
+	}
+	if _, err := hex.DecodeString(ev.SHA256); err != nil {
+		return fmt.Errorf("%w: sha256 must be a 64-character hex digest", ErrValidation)
+	}
 	_, canAppend, _, err := l.store.ProjectAccess(ctx, principal, ev.Project)
 	if err != nil {
 		return err

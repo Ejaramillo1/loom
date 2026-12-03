@@ -152,13 +152,29 @@ func (s *FeedStore) MaxSeq(ctx context.Context, project string) (int64, error) {
 }
 
 func (s *FeedStore) RegisterEvidence(ctx context.Context, principal string, ev feed.Evidence) error {
-	_, err := s.db.ExecContext(ctx, `
+	// Re-registering the same (evidence_id, version) is a no-op only when the
+	// immutable content (project, sha256, content) is identical; otherwise it
+	// is a conflict, so a client cannot silently clobber or alias an existing
+	// artifact.
+	var project, sha256, content string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT project, sha256, content FROM feed_evidence WHERE evidence_id = ? AND version = ?`,
+		ev.EvidenceID, ev.Version,
+	).Scan(&project, &sha256, &content)
+	switch {
+	case err == nil:
+		if project != ev.Project || sha256 != ev.SHA256 || content != ev.Content {
+			return feed.ErrConflict
+		}
+		return nil
+	case err != sql.ErrNoRows:
+		return fmt.Errorf("lookup evidence %s@%s: %w", ev.EvidenceID, ev.Version, err)
+	}
+	if _, err := s.db.ExecContext(ctx, `
 		INSERT INTO feed_evidence (evidence_id, project, version, sha256, selector, author, recorded_at, content)
-		VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?)
-		ON CONFLICT (evidence_id, version) DO NOTHING`,
+		VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?)`,
 		ev.EvidenceID, ev.Project, ev.Version, ev.SHA256, ev.Selector, principal, ev.Content,
-	)
-	if err != nil {
+	); err != nil {
 		return fmt.Errorf("register evidence: %w", err)
 	}
 	return nil
@@ -178,10 +194,15 @@ func (s *FeedStore) ValidateEvidenceRefs(ctx context.Context, project string, re
 			return fmt.Errorf("lookup evidence %s@%s: %w", r.EvidenceId, r.Version, err)
 		}
 		if evProject != project {
-			return fmt.Errorf("evidence %s@%s belongs to project %q, not %q", r.EvidenceId, r.Version, evProject, project)
+			// A reference from another project is indistinguishable from a
+			// missing artifact, so the denial does not disclose the project.
+			return fmt.Errorf("evidence %s@%s is not registered", r.EvidenceId, r.Version)
 		}
-		if r.Sha256 != "" && r.Sha256 != evSHA {
-			return fmt.Errorf("evidence %s@%s sha256 mismatch", r.EvidenceId, r.Version)
+		if r.Sha256 == "" {
+			return fmt.Errorf("evidence %s@%s reference requires a sha256 digest", r.EvidenceId, r.Version)
+		}
+		if r.Sha256 != evSHA {
+			return fmt.Errorf("evidence %s@%s digest mismatch", r.EvidenceId, r.Version)
 		}
 	}
 	return nil

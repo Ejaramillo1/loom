@@ -44,6 +44,13 @@ func newFeedEvent(project, eventType string) *loomv1.FeedEvent {
 	}
 }
 
+// 64-char hex digests for evidence fixtures; RegisterEvidence validates digest
+// length and hex encoding.
+const (
+	testSHA256A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	testSHA256B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+)
+
 // grant gives a principal read+append on a project (self-grant, creating the
 // project on first use), for test setup.
 func grant(t *testing.T, ledger *feed.Ledger, ctx context.Context, principal, project string) {
@@ -150,12 +157,12 @@ func TestFeedLedger_EvidenceACLAndAudit(t *testing.T) {
 
 	require.NoError(t, ledger.RegisterEvidence(ctx, principal, feed.Evidence{
 		EvidenceID: "evd-1", Project: "proj-a", Version: "1",
-		SHA256: "abc123", Selector: "root", Content: `{"kind":"fixture"}`,
+		SHA256: testSHA256A, Selector: "root", Content: `{"kind":"fixture"}`,
 	}))
 
 	// Append referencing the registered evidence -> ok.
 	ev := newFeedEvent("proj-a", "post")
-	ev.EvidenceRefs = []*loomv1.EvidenceRef{{EvidenceId: "evd-1", Version: "1", Sha256: "abc123"}}
+	ev.EvidenceRefs = []*loomv1.EvidenceRef{{EvidenceId: "evd-1", Version: "1", Sha256: testSHA256A}}
 	resp, err := ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{Event: ev, IdempotencyKey: "k1"})
 	require.NoError(t, err)
 	require.Equal(t, "1", resp.Receipt.ProjectSeq)
@@ -174,7 +181,7 @@ func TestFeedLedger_EvidenceACLAndAudit(t *testing.T) {
 
 	// sha256 mismatch -> validation error.
 	ev4 := newFeedEvent("proj-a", "post")
-	ev4.EvidenceRefs = []*loomv1.EvidenceRef{{EvidenceId: "evd-1", Version: "1", Sha256: "wrong"}}
+	ev4.EvidenceRefs = []*loomv1.EvidenceRef{{EvidenceId: "evd-1", Version: "1", Sha256: testSHA256B}}
 	_, err = ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{Event: ev4, IdempotencyKey: "k4"})
 	require.ErrorIs(t, err, feed.ErrValidation)
 
@@ -205,12 +212,12 @@ func TestFeedLedger_RegisterEvidenceRequiresAppendRight(t *testing.T) {
 
 	// ari (read-only) cannot register evidence.
 	require.ErrorIs(t, ledger.RegisterEvidence(ctx, "ari", feed.Evidence{
-		EvidenceID: "evd-x", Project: "proj", Version: "1", SHA256: "abc", Content: "{}",
+		EvidenceID: "evd-x", Project: "proj", Version: "1", SHA256: testSHA256A, Content: "{}",
 	}), feed.ErrForbidden)
 
 	// mallory (unrelated) cannot register evidence either.
 	require.ErrorIs(t, ledger.RegisterEvidence(ctx, "mallory", feed.Evidence{
-		EvidenceID: "evd-y", Project: "proj", Version: "1", SHA256: "abc", Content: "{}",
+		EvidenceID: "evd-y", Project: "proj", Version: "1", SHA256: testSHA256A, Content: "{}",
 	}), feed.ErrForbidden)
 
 	// The registry is unchanged: neither denial wrote a row.
@@ -225,8 +232,45 @@ func TestFeedLedger_RegisterEvidenceRequiresAppendRight(t *testing.T) {
 
 	// The owner still can.
 	require.NoError(t, ledger.RegisterEvidence(ctx, "hilo", feed.Evidence{
-		EvidenceID: "evd-z", Project: "proj", Version: "1", SHA256: "abc", Content: "{}",
+		EvidenceID: "evd-z", Project: "proj", Version: "1", SHA256: testSHA256A, Content: "{}",
 	}))
+}
+
+func TestFeedLedger_RegisterEvidenceConflictAndDigestValidation(t *testing.T) {
+	db := migratedDB(t)
+	ledger := feed.NewLedger(NewFeedStore(db))
+	ctx := context.Background()
+	grant(t, ledger, ctx, "hilo", "proj")
+
+	ev := feed.Evidence{EvidenceID: "evd-1", Project: "proj", Version: "1", SHA256: testSHA256A, Content: `{"a":1}`}
+
+	// First registration succeeds.
+	require.NoError(t, ledger.RegisterEvidence(ctx, "hilo", ev))
+
+	// Identical re-registration is a no-op.
+	require.NoError(t, ledger.RegisterEvidence(ctx, "hilo", ev))
+
+	// Same (evidence_id, version) with different content is a conflict.
+	changedContent := ev
+	changedContent.Content = `{"a":2}`
+	require.ErrorIs(t, ledger.RegisterEvidence(ctx, "hilo", changedContent), feed.ErrConflict)
+
+	// Same (evidence_id, version) with a different digest is a conflict.
+	changedDigest := ev
+	changedDigest.SHA256 = testSHA256B
+	require.ErrorIs(t, ledger.RegisterEvidence(ctx, "hilo", changedDigest), feed.ErrConflict)
+
+	// A malformed digest (wrong length) is rejected up front.
+	badLen := ev
+	badLen.EvidenceID = "evd-2"
+	badLen.SHA256 = "abc"
+	require.ErrorIs(t, ledger.RegisterEvidence(ctx, "hilo", badLen), feed.ErrValidation)
+
+	// A malformed digest (non-hex) is rejected up front.
+	badHex := ev
+	badHex.EvidenceID = "evd-3"
+	badHex.SHA256 = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+	require.ErrorIs(t, ledger.RegisterEvidence(ctx, "hilo", badHex), feed.ErrValidation)
 }
 
 func TestFeedLedger_ReplayStableAcrossSnapshotBoundary(t *testing.T) {
