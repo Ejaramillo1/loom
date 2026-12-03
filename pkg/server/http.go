@@ -7,10 +7,16 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
+	"io"
+	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -70,6 +76,7 @@ type HTTPServer struct {
 	corsConfig      CORSConfig
 	appHTMLProvider AppHTMLProvider
 	hitlStore       shuttle.HumanRequestStore
+	hitlHTTPToken   string // Dedicated operator token; no public write surface by default.
 }
 
 // NewHTTPServer creates an HTTP server that proxies to gRPC
@@ -109,6 +116,16 @@ func (h *HTTPServer) SetAppHTMLProvider(p AppHTMLProvider) {
 // Start(); not safe for concurrent use.
 func (h *HTTPServer) SetHumanRequestStore(store shuttle.HumanRequestStore) {
 	h.hitlStore = store
+}
+
+// SetHumanRequestToken enables the HTTP approval endpoint only with a dedicated
+// operator secret of at least 32 bytes. Configure LOOM_HITL_HTTP_TOKEN in the
+// server environment and use an Authorization: Bearer header on requests.
+// Must be called before Start; never log or expose the token.
+func (h *HTTPServer) SetHumanRequestToken(token string) {
+	if len(token) >= 32 {
+		h.hitlHTTPToken = token
+	}
 }
 
 // Start starts the HTTP server
@@ -338,59 +355,117 @@ func (h *HTTPServer) handleOpenAPISpec(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(spec)
 }
 
-// handleHumanRequestRespond answers a stored HITL request (approval hold).
-// POST /v1/human-requests/{request_id}:respond with a JSON body
-// {"status": "approved"|"rejected"|"responded", "response": "…"}.
-// Mirrors `looms hitl respond`: the status vocabulary is validated
-// verbatim, PARKED turns are refused (their decision must go through the
-// agent's ResumeChat entry point), and success is judged by reading the
-// row back — never by the write returning nil.
+// handleHumanRequestRespond answers a stored HITL hold. Unlike the regular
+// grpc-gateway paths this handler accesses the store directly, so it MUST
+// authenticate independently. Fail closed when the dedicated secret is unset.
+// The token is an operator credential, not an end-user identity.
 func (h *HTTPServer) handleHumanRequestRespond(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if h.hitlHTTPToken == "" {
+		http.Error(w, "HITL HTTP responses are disabled (configure LOOM_HITL_HTTP_TOKEN)", http.StatusServiceUnavailable)
+		return
+	}
+	// A dedicated bearer token must not traverse an unencrypted remote HTTP
+	// connection. Loopback is allowed for the local IDE and a same-host TLS proxy.
+	if r.TLS == nil {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
+			http.Error(w, "HITL HTTP responses require TLS or a loopback connection", http.StatusForbidden)
+			return
+		}
+	}
+	provided := r.Header.Get("Authorization")
+	if subtle.ConstantTimeCompare([]byte(provided), []byte("Bearer "+h.hitlHTTPToken)) != 1 {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
 	if h.hitlStore == nil {
 		http.Error(w, "The HITL request store is not available on this server.", http.StatusNotImplemented)
 		return
 	}
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	path := strings.TrimPrefix(r.URL.Path, "/v1/human-requests/")
 	requestID, ok := strings.CutSuffix(path, ":respond")
-	if !ok || requestID == "" {
+	if !ok || requestID == "" || len(requestID) > 256 || strings.Contains(requestID, "/") {
 		http.Error(w, "Expected /v1/human-requests/{request_id}:respond", http.StatusBadRequest)
 		return
 	}
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return
+	}
+	const maxBodyBytes = 16 << 10
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	decoder.DisallowUnknownFields()
 	var body struct {
 		Status   string `json:"status"`
 		Response string `json:"response"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		http.Error(w, fmt.Sprintf("Invalid request: %v", err), http.StatusBadRequest)
+	if err := decoder.Decode(&body); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+		} else {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+		}
+		return
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		http.Error(w, "Expected exactly one JSON object", http.StatusBadRequest)
 		return
 	}
 	switch body.Status {
 	case "approved", "rejected", "responded":
 	default:
-		http.Error(w, `invalid status (must be approved, rejected, or responded)`, http.StatusBadRequest)
+		http.Error(w, "invalid status (must be approved, rejected, or responded)", http.StatusBadRequest)
 		return
 	}
 	ctx := r.Context()
-	before, gerr := h.hitlStore.Get(ctx, requestID)
-	if gerr != nil || before == nil {
-		http.Error(w, "request not found", http.StatusNotFound)
+	before, err := h.hitlStore.Get(ctx, requestID)
+	if err != nil {
+		// Stores differ on missing-row behavior; do not treat an I/O failure
+		// as permission to skip the parked-request guard.
+		http.Error(w, "Unable to read request", http.StatusNotFound)
+		return
+	}
+	if before == nil {
+		http.Error(w, "Request not found", http.StatusNotFound)
 		return
 	}
 	if before.RequestType == "parked" {
-		http.Error(w, "parked turns must be decided through the agent's ResumeChat entry point, not answered here", http.StatusConflict)
+		http.Error(w, "parked turns must be decided through ResumeChat", http.StatusConflict)
 		return
 	}
-	if err := h.hitlStore.RespondToRequest(ctx, requestID, body.Status, body.Response, "human", nil); err != nil {
-		http.Error(w, fmt.Sprintf("Error responding to request: %v", err), http.StatusInternalServerError)
+	if before.Status != "pending" || !time.Now().Before(before.ExpiresAt) {
+		http.Error(w, "Request is already decided or expired", http.StatusConflict)
+		return
+	}
+	// The store's compare-and-set is a no-op for a lost race. Give this
+	// response a unique marker and read it back to prove our write won.
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		http.Error(w, "Unable to create response audit marker", http.StatusInternalServerError)
+		return
+	}
+	respondedBy := "http:" + hex.EncodeToString(nonce[:])
+	if err := h.hitlStore.RespondToRequest(ctx, requestID, body.Status, body.Response, respondedBy, nil); err != nil {
+		http.Error(w, "Unable to record response", http.StatusInternalServerError)
 		return
 	}
 	after, err := h.hitlStore.Get(ctx, requestID)
 	if err != nil || after == nil {
-		http.Error(w, "The store accepted the write but the row could not be read back.", http.StatusInternalServerError)
+		http.Error(w, "Response could not be verified", http.StatusInternalServerError)
+		return
+	}
+	if after.Status != body.Status || after.Response != body.Response || after.RespondedBy != respondedBy {
+		http.Error(w, "Response was not recorded; request was decided by another writer", http.StatusConflict)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
