@@ -87,6 +87,29 @@ func (s *FeedServiceImpl) GrantAccess(ctx context.Context, req *loomv1.GrantAcce
 	return &loomv1.GrantAccessResponse{Ok: true}, nil
 }
 
+// RegisterEvidence durably records an artifact in the project's evidence
+// registry. The author is server-derived from the authenticated principal.
+func (s *FeedServiceImpl) RegisterEvidence(ctx context.Context, req *loomv1.RegisterEvidenceRequest) (*loomv1.RegisterEvidenceResponse, error) {
+	principal, err := requirePrincipal(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if req == nil || req.EvidenceId == "" || req.Project == "" || req.Version == "" || req.Sha256 == "" {
+		return nil, status.Error(codes.InvalidArgument, "evidence_id, project, version and sha256 are required")
+	}
+	if err := s.ledger.RegisterEvidence(ctx, principal, feed.Evidence{
+		EvidenceID: req.EvidenceId,
+		Project:    req.Project,
+		Version:    req.Version,
+		SHA256:     req.Sha256,
+		Selector:   req.Selector,
+		Content:    req.Content,
+	}); err != nil {
+		return nil, feedStatusError(err)
+	}
+	return &loomv1.RegisterEvidenceResponse{Ok: true}, nil
+}
+
 // requirePrincipal extracts the authenticated principal and refuses both the
 // unauthenticated fallback and the caller-supplied x-user-id path: the feed
 // only accepts a principal whose JWT was verified by the Supabase

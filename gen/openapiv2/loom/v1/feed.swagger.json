@@ -126,6 +126,39 @@
           "FeedService"
         ]
       }
+    },
+    "/v1/feed:register-evidence": {
+      "post": {
+        "summary": "RegisterEvidence durably records an artifact in the project-scoped\nevidence registry. The author is server-derived from the authenticated\nprincipal; re-registering the same (evidence_id, version) is a no-op.",
+        "operationId": "FeedService_RegisterEvidence",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1RegisterEvidenceResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1RegisterEvidenceRequest"
+            }
+          }
+        ],
+        "tags": [
+          "FeedService"
+        ]
+      }
     }
   },
   "definitions": {
@@ -423,6 +456,41 @@
         },
         "coverage": {
           "$ref": "#/definitions/v1FeedCoverage"
+        },
+        "error": {
+          "$ref": "#/definitions/v1FeedError"
+        }
+      }
+    },
+    "v1RegisterEvidenceRequest": {
+      "type": "object",
+      "properties": {
+        "evidenceId": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "selector": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string",
+          "description": "The artifact content as a JSON payload (opaque to the registry)."
+        }
+      }
+    },
+    "v1RegisterEvidenceResponse": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
         },
         "error": {
           "$ref": "#/definitions/v1FeedError"

@@ -33,9 +33,10 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	FeedService_AppendFeed_FullMethodName  = "/loom.v1.FeedService/AppendFeed"
-	FeedService_ReadFeed_FullMethodName    = "/loom.v1.FeedService/ReadFeed"
-	FeedService_GrantAccess_FullMethodName = "/loom.v1.FeedService/GrantAccess"
+	FeedService_AppendFeed_FullMethodName       = "/loom.v1.FeedService/AppendFeed"
+	FeedService_ReadFeed_FullMethodName         = "/loom.v1.FeedService/ReadFeed"
+	FeedService_GrantAccess_FullMethodName      = "/loom.v1.FeedService/GrantAccess"
+	FeedService_RegisterEvidence_FullMethodName = "/loom.v1.FeedService/RegisterEvidence"
 )
 
 // FeedServiceClient is the client API for FeedService service.
@@ -61,6 +62,10 @@ type FeedServiceClient interface {
 	// GrantAccess grants read/append rights on a project to a principal.
 	// The caller must hold append rights on the project (or be creating it).
 	GrantAccess(ctx context.Context, in *GrantAccessRequest, opts ...grpc.CallOption) (*GrantAccessResponse, error)
+	// RegisterEvidence durably records an artifact in the project-scoped
+	// evidence registry. The author is server-derived from the authenticated
+	// principal; re-registering the same (evidence_id, version) is a no-op.
+	RegisterEvidence(ctx context.Context, in *RegisterEvidenceRequest, opts ...grpc.CallOption) (*RegisterEvidenceResponse, error)
 }
 
 type feedServiceClient struct {
@@ -101,6 +106,16 @@ func (c *feedServiceClient) GrantAccess(ctx context.Context, in *GrantAccessRequ
 	return out, nil
 }
 
+func (c *feedServiceClient) RegisterEvidence(ctx context.Context, in *RegisterEvidenceRequest, opts ...grpc.CallOption) (*RegisterEvidenceResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RegisterEvidenceResponse)
+	err := c.cc.Invoke(ctx, FeedService_RegisterEvidence_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // FeedServiceServer is the server API for FeedService service.
 // All implementations must embed UnimplementedFeedServiceServer
 // for forward compatibility.
@@ -124,6 +139,10 @@ type FeedServiceServer interface {
 	// GrantAccess grants read/append rights on a project to a principal.
 	// The caller must hold append rights on the project (or be creating it).
 	GrantAccess(context.Context, *GrantAccessRequest) (*GrantAccessResponse, error)
+	// RegisterEvidence durably records an artifact in the project-scoped
+	// evidence registry. The author is server-derived from the authenticated
+	// principal; re-registering the same (evidence_id, version) is a no-op.
+	RegisterEvidence(context.Context, *RegisterEvidenceRequest) (*RegisterEvidenceResponse, error)
 	mustEmbedUnimplementedFeedServiceServer()
 }
 
@@ -142,6 +161,9 @@ func (UnimplementedFeedServiceServer) ReadFeed(context.Context, *ReadFeedRequest
 }
 func (UnimplementedFeedServiceServer) GrantAccess(context.Context, *GrantAccessRequest) (*GrantAccessResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GrantAccess not implemented")
+}
+func (UnimplementedFeedServiceServer) RegisterEvidence(context.Context, *RegisterEvidenceRequest) (*RegisterEvidenceResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RegisterEvidence not implemented")
 }
 func (UnimplementedFeedServiceServer) mustEmbedUnimplementedFeedServiceServer() {}
 func (UnimplementedFeedServiceServer) testEmbeddedByValue()                     {}
@@ -218,6 +240,24 @@ func _FeedService_GrantAccess_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _FeedService_RegisterEvidence_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RegisterEvidenceRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FeedServiceServer).RegisterEvidence(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: FeedService_RegisterEvidence_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FeedServiceServer).RegisterEvidence(ctx, req.(*RegisterEvidenceRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // FeedService_ServiceDesc is the grpc.ServiceDesc for FeedService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -236,6 +276,10 @@ var FeedService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GrantAccess",
 			Handler:    _FeedService_GrantAccess_Handler,
+		},
+		{
+			MethodName: "RegisterEvidence",
+			Handler:    _FeedService_RegisterEvidence_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

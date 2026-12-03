@@ -54,6 +54,16 @@ service FeedService {
       body: "*"
     };
   }
+
+  // RegisterEvidence durably records an artifact in the project-scoped
+  // evidence registry. The author is server-derived from the authenticated
+  // principal; re-registering the same (evidence_id, version) is a no-op.
+  rpc RegisterEvidence(RegisterEvidenceRequest) returns (RegisterEvidenceResponse) {
+    option (google.api.http) = {
+      post: "/v1/feed:register-evidence"
+      body: "*"
+    };
+  }
 }
 
 // FeedEvent is the envelope for one committed feed event. The event_id,
@@ -168,6 +178,21 @@ message GrantAccessRequest {
 }
 
 message GrantAccessResponse {
+  bool ok = 1;
+  FeedError error = 2;
+}
+
+message RegisterEvidenceRequest {
+  string evidence_id = 1;
+  string project = 2;
+  string version = 3;
+  string sha256 = 4;
+  string selector = 5;
+  // The artifact content as a JSON payload (opaque to the registry).
+  string content = 6;
+}
+
+message RegisterEvidenceResponse {
   bool ok = 1;
   FeedError error = 2;
 }

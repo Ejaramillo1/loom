@@ -977,6 +977,143 @@ func (x *GrantAccessResponse) GetError() *FeedError {
 	return nil
 }
 
+type RegisterEvidenceRequest struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	EvidenceId string                 `protobuf:"bytes,1,opt,name=evidence_id,json=evidenceId,proto3" json:"evidence_id,omitempty"`
+	Project    string                 `protobuf:"bytes,2,opt,name=project,proto3" json:"project,omitempty"`
+	Version    string                 `protobuf:"bytes,3,opt,name=version,proto3" json:"version,omitempty"`
+	Sha256     string                 `protobuf:"bytes,4,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	Selector   string                 `protobuf:"bytes,5,opt,name=selector,proto3" json:"selector,omitempty"`
+	// The artifact content as a JSON payload (opaque to the registry).
+	Content       string `protobuf:"bytes,6,opt,name=content,proto3" json:"content,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RegisterEvidenceRequest) Reset() {
+	*x = RegisterEvidenceRequest{}
+	mi := &file_loom_v1_feed_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RegisterEvidenceRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RegisterEvidenceRequest) ProtoMessage() {}
+
+func (x *RegisterEvidenceRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_loom_v1_feed_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RegisterEvidenceRequest.ProtoReflect.Descriptor instead.
+func (*RegisterEvidenceRequest) Descriptor() ([]byte, []int) {
+	return file_loom_v1_feed_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *RegisterEvidenceRequest) GetEvidenceId() string {
+	if x != nil {
+		return x.EvidenceId
+	}
+	return ""
+}
+
+func (x *RegisterEvidenceRequest) GetProject() string {
+	if x != nil {
+		return x.Project
+	}
+	return ""
+}
+
+func (x *RegisterEvidenceRequest) GetVersion() string {
+	if x != nil {
+		return x.Version
+	}
+	return ""
+}
+
+func (x *RegisterEvidenceRequest) GetSha256() string {
+	if x != nil {
+		return x.Sha256
+	}
+	return ""
+}
+
+func (x *RegisterEvidenceRequest) GetSelector() string {
+	if x != nil {
+		return x.Selector
+	}
+	return ""
+}
+
+func (x *RegisterEvidenceRequest) GetContent() string {
+	if x != nil {
+		return x.Content
+	}
+	return ""
+}
+
+type RegisterEvidenceResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Ok            bool                   `protobuf:"varint,1,opt,name=ok,proto3" json:"ok,omitempty"`
+	Error         *FeedError             `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RegisterEvidenceResponse) Reset() {
+	*x = RegisterEvidenceResponse{}
+	mi := &file_loom_v1_feed_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RegisterEvidenceResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RegisterEvidenceResponse) ProtoMessage() {}
+
+func (x *RegisterEvidenceResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_loom_v1_feed_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RegisterEvidenceResponse.ProtoReflect.Descriptor instead.
+func (*RegisterEvidenceResponse) Descriptor() ([]byte, []int) {
+	return file_loom_v1_feed_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *RegisterEvidenceResponse) GetOk() bool {
+	if x != nil {
+		return x.Ok
+	}
+	return false
+}
+
+func (x *RegisterEvidenceResponse) GetError() *FeedError {
+	if x != nil {
+		return x.Error
+	}
+	return nil
+}
+
 var File_loom_v1_feed_proto protoreflect.FileDescriptor
 
 const file_loom_v1_feed_proto_rawDesc = "" +
@@ -1074,12 +1211,24 @@ const file_loom_v1_feed_proto_rawDesc = "" +
 	"can_append\x18\x04 \x01(\bR\tcanAppend\"O\n" +
 	"\x13GrantAccessResponse\x12\x0e\n" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x12(\n" +
-	"\x05error\x18\x02 \x01(\v2\x12.loom.v1.FeedErrorR\x05error2\xb9\x02\n" +
+	"\x05error\x18\x02 \x01(\v2\x12.loom.v1.FeedErrorR\x05error\"\xbc\x01\n" +
+	"\x17RegisterEvidenceRequest\x12\x1f\n" +
+	"\vevidence_id\x18\x01 \x01(\tR\n" +
+	"evidenceId\x12\x18\n" +
+	"\aproject\x18\x02 \x01(\tR\aproject\x12\x18\n" +
+	"\aversion\x18\x03 \x01(\tR\aversion\x12\x16\n" +
+	"\x06sha256\x18\x04 \x01(\tR\x06sha256\x12\x1a\n" +
+	"\bselector\x18\x05 \x01(\tR\bselector\x12\x18\n" +
+	"\acontent\x18\x06 \x01(\tR\acontent\"T\n" +
+	"\x18RegisterEvidenceResponse\x12\x0e\n" +
+	"\x02ok\x18\x01 \x01(\bR\x02ok\x12(\n" +
+	"\x05error\x18\x02 \x01(\v2\x12.loom.v1.FeedErrorR\x05error2\xb9\x03\n" +
 	"\vFeedService\x12a\n" +
 	"\n" +
 	"AppendFeed\x12\x1a.loom.v1.AppendFeedRequest\x1a\x1b.loom.v1.AppendFeedResponse\"\x1a\x82\xd3\xe4\x93\x02\x14:\x01*\"\x0f/v1/feed:append\x12[\n" +
 	"\bReadFeed\x12\x18.loom.v1.ReadFeedRequest\x1a\x19.loom.v1.ReadFeedResponse\"\x1a\x82\xd3\xe4\x93\x02\x14\x12\x12/v1/feed/{project}\x12j\n" +
-	"\vGrantAccess\x12\x1b.loom.v1.GrantAccessRequest\x1a\x1c.loom.v1.GrantAccessResponse\" \x82\xd3\xe4\x93\x02\x1a:\x01*\"\x15/v1/feed:grant-accessB5Z3github.com/teradata-labs/loom/gen/go/loom/v1;loomv1b\x06proto3"
+	"\vGrantAccess\x12\x1b.loom.v1.GrantAccessRequest\x1a\x1c.loom.v1.GrantAccessResponse\" \x82\xd3\xe4\x93\x02\x1a:\x01*\"\x15/v1/feed:grant-access\x12~\n" +
+	"\x10RegisterEvidence\x12 .loom.v1.RegisterEvidenceRequest\x1a!.loom.v1.RegisterEvidenceResponse\"%\x82\xd3\xe4\x93\x02\x1f:\x01*\"\x1a/v1/feed:register-evidenceB5Z3github.com/teradata-labs/loom/gen/go/loom/v1;loomv1b\x06proto3"
 
 var (
 	file_loom_v1_feed_proto_rawDescOnce sync.Once
@@ -1093,24 +1242,26 @@ func file_loom_v1_feed_proto_rawDescGZIP() []byte {
 	return file_loom_v1_feed_proto_rawDescData
 }
 
-var file_loom_v1_feed_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_loom_v1_feed_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_loom_v1_feed_proto_goTypes = []any{
-	(*FeedEvent)(nil),           // 0: loom.v1.FeedEvent
-	(*EvidenceRef)(nil),         // 1: loom.v1.EvidenceRef
-	(*AppendFeedRequest)(nil),   // 2: loom.v1.AppendFeedRequest
-	(*AppendFeedResponse)(nil),  // 3: loom.v1.AppendFeedResponse
-	(*FeedReceipt)(nil),         // 4: loom.v1.FeedReceipt
-	(*FeedError)(nil),           // 5: loom.v1.FeedError
-	(*ReadFeedRequest)(nil),     // 6: loom.v1.ReadFeedRequest
-	(*ReadFeedResponse)(nil),    // 7: loom.v1.ReadFeedResponse
-	(*FeedCoverage)(nil),        // 8: loom.v1.FeedCoverage
-	(*GrantAccessRequest)(nil),  // 9: loom.v1.GrantAccessRequest
-	(*GrantAccessResponse)(nil), // 10: loom.v1.GrantAccessResponse
-	(*structpb.Struct)(nil),     // 11: google.protobuf.Struct
+	(*FeedEvent)(nil),                // 0: loom.v1.FeedEvent
+	(*EvidenceRef)(nil),              // 1: loom.v1.EvidenceRef
+	(*AppendFeedRequest)(nil),        // 2: loom.v1.AppendFeedRequest
+	(*AppendFeedResponse)(nil),       // 3: loom.v1.AppendFeedResponse
+	(*FeedReceipt)(nil),              // 4: loom.v1.FeedReceipt
+	(*FeedError)(nil),                // 5: loom.v1.FeedError
+	(*ReadFeedRequest)(nil),          // 6: loom.v1.ReadFeedRequest
+	(*ReadFeedResponse)(nil),         // 7: loom.v1.ReadFeedResponse
+	(*FeedCoverage)(nil),             // 8: loom.v1.FeedCoverage
+	(*GrantAccessRequest)(nil),       // 9: loom.v1.GrantAccessRequest
+	(*GrantAccessResponse)(nil),      // 10: loom.v1.GrantAccessResponse
+	(*RegisterEvidenceRequest)(nil),  // 11: loom.v1.RegisterEvidenceRequest
+	(*RegisterEvidenceResponse)(nil), // 12: loom.v1.RegisterEvidenceResponse
+	(*structpb.Struct)(nil),          // 13: google.protobuf.Struct
 }
 var file_loom_v1_feed_proto_depIdxs = []int32{
 	1,  // 0: loom.v1.FeedEvent.evidence_refs:type_name -> loom.v1.EvidenceRef
-	11, // 1: loom.v1.FeedEvent.payload:type_name -> google.protobuf.Struct
+	13, // 1: loom.v1.FeedEvent.payload:type_name -> google.protobuf.Struct
 	0,  // 2: loom.v1.AppendFeedRequest.event:type_name -> loom.v1.FeedEvent
 	4,  // 3: loom.v1.AppendFeedResponse.receipt:type_name -> loom.v1.FeedReceipt
 	5,  // 4: loom.v1.AppendFeedResponse.error:type_name -> loom.v1.FeedError
@@ -1118,17 +1269,20 @@ var file_loom_v1_feed_proto_depIdxs = []int32{
 	8,  // 6: loom.v1.ReadFeedResponse.coverage:type_name -> loom.v1.FeedCoverage
 	5,  // 7: loom.v1.ReadFeedResponse.error:type_name -> loom.v1.FeedError
 	5,  // 8: loom.v1.GrantAccessResponse.error:type_name -> loom.v1.FeedError
-	2,  // 9: loom.v1.FeedService.AppendFeed:input_type -> loom.v1.AppendFeedRequest
-	6,  // 10: loom.v1.FeedService.ReadFeed:input_type -> loom.v1.ReadFeedRequest
-	9,  // 11: loom.v1.FeedService.GrantAccess:input_type -> loom.v1.GrantAccessRequest
-	3,  // 12: loom.v1.FeedService.AppendFeed:output_type -> loom.v1.AppendFeedResponse
-	7,  // 13: loom.v1.FeedService.ReadFeed:output_type -> loom.v1.ReadFeedResponse
-	10, // 14: loom.v1.FeedService.GrantAccess:output_type -> loom.v1.GrantAccessResponse
-	12, // [12:15] is the sub-list for method output_type
-	9,  // [9:12] is the sub-list for method input_type
-	9,  // [9:9] is the sub-list for extension type_name
-	9,  // [9:9] is the sub-list for extension extendee
-	0,  // [0:9] is the sub-list for field type_name
+	5,  // 9: loom.v1.RegisterEvidenceResponse.error:type_name -> loom.v1.FeedError
+	2,  // 10: loom.v1.FeedService.AppendFeed:input_type -> loom.v1.AppendFeedRequest
+	6,  // 11: loom.v1.FeedService.ReadFeed:input_type -> loom.v1.ReadFeedRequest
+	9,  // 12: loom.v1.FeedService.GrantAccess:input_type -> loom.v1.GrantAccessRequest
+	11, // 13: loom.v1.FeedService.RegisterEvidence:input_type -> loom.v1.RegisterEvidenceRequest
+	3,  // 14: loom.v1.FeedService.AppendFeed:output_type -> loom.v1.AppendFeedResponse
+	7,  // 15: loom.v1.FeedService.ReadFeed:output_type -> loom.v1.ReadFeedResponse
+	10, // 16: loom.v1.FeedService.GrantAccess:output_type -> loom.v1.GrantAccessResponse
+	12, // 17: loom.v1.FeedService.RegisterEvidence:output_type -> loom.v1.RegisterEvidenceResponse
+	14, // [14:18] is the sub-list for method output_type
+	10, // [10:14] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_loom_v1_feed_proto_init() }
@@ -1142,7 +1296,7 @@ func file_loom_v1_feed_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_loom_v1_feed_proto_rawDesc), len(file_loom_v1_feed_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   11,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
