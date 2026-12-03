@@ -2575,6 +2575,7 @@ func runServe(cmd *cobra.Command, args []string) {
 	// first and establishes the user identity from the token's subject; the
 	// legacy user-id interceptor then defers to that identity (see extractUserID).
 	// When auth is disabled, only the legacy interceptor runs (unchanged behavior).
+	var hitlHTTPAuthenticator *server.Authenticator
 	unaryInterceptors := make([]grpc.UnaryServerInterceptor, 0, 2)
 	streamInterceptors := make([]grpc.StreamServerInterceptor, 0, 2)
 	if config.Server.Auth.Enabled {
@@ -2582,6 +2583,7 @@ func runServe(cmd *cobra.Command, args []string) {
 		if err != nil {
 			logger.Fatal("failed to initialize Supabase-JWT authenticator", zap.Error(err))
 		}
+		hitlHTTPAuthenticator = authr
 		unaryInterceptors = append(unaryInterceptors, authr.UnaryServerInterceptor())
 		streamInterceptors = append(streamInterceptors, authr.StreamServerInterceptor())
 		logger.Info("Supabase-JWT authentication enabled",
@@ -3866,12 +3868,20 @@ func runServe(cmd *cobra.Command, args []string) {
 		if hitlStore != nil {
 			httpSrv.SetHumanRequestStore(hitlStore)
 		}
-		// The HITL response endpoint bypasses the gRPC interceptors because
-		// it writes to the store directly. Require an explicit operator secret
-		// rather than exposing an unauthenticated approval path.
-		if token := os.Getenv("LOOM_HITL_HTTP_TOKEN"); len(token) >= 32 {
+		// This handler bypasses gRPC interceptors. PostgreSQL holds require
+		// the verified JWT identity to enforce RLS; a shared operator token
+		// MUST NOT bypass tenant isolation. SQLite is explicitly single-tenant
+		// and uses a separate opt-in operator secret instead.
+		if config.Storage.Backend == "postgres" {
+			if hitlHTTPAuthenticator != nil {
+				httpSrv.SetHumanRequestAuthenticator(hitlHTTPAuthenticator)
+				logger.Info("HITL HTTP responses enabled with JWT and PostgreSQL tenant RLS")
+			} else {
+				logger.Warn("HITL HTTP responses disabled: PostgreSQL requires JWT authentication")
+			}
+		} else if token := os.Getenv("LOOM_HITL_HTTP_TOKEN"); len(token) >= 32 {
 			httpSrv.SetHumanRequestToken(token)
-			logger.Info("HITL HTTP responses enabled with dedicated bearer authentication")
+			logger.Info("HITL HTTP responses enabled with single-tenant operator token")
 		} else {
 			logger.Info("HITL HTTP responses disabled; set LOOM_HITL_HTTP_TOKEN (minimum 32 bytes) to opt in")
 		}
