@@ -138,10 +138,19 @@ func NewLedger(store Store) *Ledger {
 }
 
 // RegisterEvidence records an artifact in the project-scoped registry. The
-// author is server-derived from principal, never taken from the caller.
+// author is server-derived from principal, never taken from the caller. Only a
+// principal who can append to the project may register artifacts for it.
 func (l *Ledger) RegisterEvidence(ctx context.Context, principal string, ev Evidence) error {
 	if ev.EvidenceID == "" || ev.Project == "" || ev.Version == "" || ev.SHA256 == "" {
 		return fmt.Errorf("%w: evidence_id, project, version and sha256 are required", ErrValidation)
+	}
+	_, canAppend, _, err := l.store.ProjectAccess(ctx, principal, ev.Project)
+	if err != nil {
+		return err
+	}
+	if !canAppend {
+		_ = l.store.RecordAudit(ctx, principal, ev.Project, "register_evidence", ev.EvidenceID, "denied", "forbidden")
+		return ErrForbidden
 	}
 	ev.Author = principal
 	if err := l.store.RegisterEvidence(ctx, principal, ev); err != nil {

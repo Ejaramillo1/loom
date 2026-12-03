@@ -194,6 +194,41 @@ func TestFeedLedger_EvidenceACLAndAudit(t *testing.T) {
 	require.Equal(t, 1, conflictCount)
 }
 
+func TestFeedLedger_RegisterEvidenceRequiresAppendRight(t *testing.T) {
+	db := migratedDB(t)
+	ledger := feed.NewLedger(NewFeedStore(db))
+	ctx := context.Background()
+
+	// hilo creates the project and grants ari read-only.
+	grant(t, ledger, ctx, "hilo", "proj")
+	require.NoError(t, ledger.GrantAccess(ctx, "hilo", "proj", "ari", true, false))
+
+	// ari (read-only) cannot register evidence.
+	require.ErrorIs(t, ledger.RegisterEvidence(ctx, "ari", feed.Evidence{
+		EvidenceID: "evd-x", Project: "proj", Version: "1", SHA256: "abc", Content: "{}",
+	}), feed.ErrForbidden)
+
+	// mallory (unrelated) cannot register evidence either.
+	require.ErrorIs(t, ledger.RegisterEvidence(ctx, "mallory", feed.Evidence{
+		EvidenceID: "evd-y", Project: "proj", Version: "1", SHA256: "abc", Content: "{}",
+	}), feed.ErrForbidden)
+
+	// The registry is unchanged: neither denial wrote a row.
+	var n int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM feed_evidence`).Scan(&n))
+	require.Equal(t, 0, n)
+
+	// Denials are audited.
+	var denied int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM feed_audit WHERE operation = 'register_evidence' AND outcome = 'denied'`).Scan(&denied))
+	require.Equal(t, 2, denied)
+
+	// The owner still can.
+	require.NoError(t, ledger.RegisterEvidence(ctx, "hilo", feed.Evidence{
+		EvidenceID: "evd-z", Project: "proj", Version: "1", SHA256: "abc", Content: "{}",
+	}))
+}
+
 func TestFeedLedger_ReplayStableAcrossSnapshotBoundary(t *testing.T) {
 	db := migratedDB(t)
 	ledger := feed.NewLedger(NewFeedStore(db))
