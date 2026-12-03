@@ -28,6 +28,7 @@ import (
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/shuttle"
+	"github.com/teradata-labs/loom/pkg/storage/postgres"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -76,7 +77,8 @@ type HTTPServer struct {
 	corsConfig      CORSConfig
 	appHTMLProvider AppHTMLProvider
 	hitlStore       shuttle.HumanRequestStore
-	hitlHTTPToken   string // Dedicated operator token; no public write surface by default.
+	hitlHTTPToken   string // Dedicated operator token for single-tenant SQLite.
+	hitlAuth        *Authenticator // Tenant-aware JWT auth for PostgreSQL.
 }
 
 // NewHTTPServer creates an HTTP server that proxies to gRPC
@@ -126,6 +128,14 @@ func (h *HTTPServer) SetHumanRequestToken(token string) {
 	if len(token) >= 32 {
 		h.hitlHTTPToken = token
 	}
+}
+
+// SetHumanRequestAuthenticator enables tenant-scoped HITL HTTP responses
+// with verified Supabase JWT identity. The store must enforce user scoping
+// (PostgreSQL RLS); never enable this on shared single-tenant SQLite.
+// Must be called before Start.
+func (h *HTTPServer) SetHumanRequestAuthenticator(auth *Authenticator) {
+	h.hitlAuth = auth
 }
 
 // Start starts the HTTP server
@@ -358,7 +368,7 @@ func (h *HTTPServer) handleOpenAPISpec(w http.ResponseWriter, r *http.Request) {
 // handleHumanRequestRespond answers a stored HITL hold. Unlike the regular
 // grpc-gateway paths this handler accesses the store directly, so it MUST
 // authenticate independently. Fail closed when the dedicated secret is unset.
-// The token is an operator credential, not an end-user identity.
+// SQLite uses a dedicated operator token; Postgres uses JWT + tenant RLS.
 func (h *HTTPServer) handleHumanRequestRespond(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodPost {
@@ -366,8 +376,8 @@ func (h *HTTPServer) handleHumanRequestRespond(w http.ResponseWriter, r *http.Re
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if h.hitlHTTPToken == "" {
-		http.Error(w, "HITL HTTP responses are disabled (configure LOOM_HITL_HTTP_TOKEN)", http.StatusServiceUnavailable)
+	if h.hitlHTTPToken == "" && h.hitlAuth == nil {
+		http.Error(w, "HITL HTTP responses are disabled", http.StatusServiceUnavailable)
 		return
 	}
 	// A dedicated bearer token must not traverse an unencrypted remote HTTP
@@ -379,11 +389,28 @@ func (h *HTTPServer) handleHumanRequestRespond(w http.ResponseWriter, r *http.Re
 			return
 		}
 	}
-	provided := r.Header.Get("Authorization")
-	if subtle.ConstantTimeCompare([]byte(provided), []byte("Bearer "+h.hitlHTTPToken)) != 1 {
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
+	ctx := r.Context()
+	actor := "http"
+	if h.hitlAuth != nil {
+		// Match the configured gRPC JWT validator and carry the verified user
+		// into the Postgres store context; without this the RLS query cannot
+		// locate the held request. Optional JWT mode is still strict here.
+		incoming := metadata.NewIncomingContext(ctx, metadata.Pairs(authMetadataKey, r.Header.Get("Authorization")))
+		var err error
+		ctx, err = h.hitlAuth.authenticate(incoming)
+		if err != nil || postgres.UserIDFromContext(ctx) == "" {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		actor = "user:" + postgres.UserIDFromContext(ctx)
+	} else {
+		provided := r.Header.Get("Authorization")
+		if subtle.ConstantTimeCompare([]byte(provided), []byte("Bearer "+h.hitlHTTPToken)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
 	}
 	if h.hitlStore == nil {
 		http.Error(w, "The HITL request store is not available on this server.", http.StatusNotImplemented)
@@ -427,7 +454,6 @@ func (h *HTTPServer) handleHumanRequestRespond(w http.ResponseWriter, r *http.Re
 		http.Error(w, "invalid status (must be approved, rejected, or responded)", http.StatusBadRequest)
 		return
 	}
-	ctx := r.Context()
 	before, err := h.hitlStore.Get(ctx, requestID)
 	if err != nil {
 		// Stores differ on missing-row behavior; do not treat an I/O failure
@@ -454,7 +480,7 @@ func (h *HTTPServer) handleHumanRequestRespond(w http.ResponseWriter, r *http.Re
 		http.Error(w, "Unable to create response audit marker", http.StatusInternalServerError)
 		return
 	}
-	respondedBy := "http:" + hex.EncodeToString(nonce[:])
+	respondedBy := actor + ":" + hex.EncodeToString(nonce[:])
 	if err := h.hitlStore.RespondToRequest(ctx, requestID, body.Status, body.Response, respondedBy, nil); err != nil {
 		http.Error(w, "Unable to record response", http.StatusInternalServerError)
 		return
