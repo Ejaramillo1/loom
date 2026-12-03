@@ -211,21 +211,25 @@ func newAuditID() (string, error) {
 	return "aud_" + hex.EncodeToString(b[:]), nil
 }
 
-func (s *FeedStore) GrantProjectAccess(ctx context.Context, project, target string, canRead, canAppend bool) error {
-	read, appendv := 0, 0
+func (s *FeedStore) GrantProjectAccess(ctx context.Context, project, target string, canRead, canAppend, canManage bool) error {
+	read, appendv, manage := 0, 0, 0
 	if canRead {
 		read = 1
 	}
 	if canAppend {
 		appendv = 1
 	}
+	if canManage {
+		manage = 1
+	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO feed_project_acl (project, principal, can_read, can_append)
-		VALUES (?, ?, ?, ?)
+		INSERT INTO feed_project_acl (project, principal, can_read, can_append, can_manage)
+		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT (project, principal) DO UPDATE SET
 			can_read = excluded.can_read,
-			can_append = excluded.can_append`,
-		project, target, read, appendv,
+			can_append = excluded.can_append,
+			can_manage = excluded.can_manage`,
+		project, target, read, appendv, manage,
 	)
 	if err != nil {
 		return fmt.Errorf("grant project access: %w", err)
@@ -233,19 +237,19 @@ func (s *FeedStore) GrantProjectAccess(ctx context.Context, project, target stri
 	return nil
 }
 
-func (s *FeedStore) ProjectAccess(ctx context.Context, principal, project string) (bool, bool, error) {
-	var canRead, canAppend int
+func (s *FeedStore) ProjectAccess(ctx context.Context, principal, project string) (bool, bool, bool, error) {
+	var canRead, canAppend, canManage int
 	err := s.db.QueryRowContext(ctx,
-		`SELECT can_read, can_append FROM feed_project_acl WHERE project = ? AND principal = ?`,
+		`SELECT can_read, can_append, can_manage FROM feed_project_acl WHERE project = ? AND principal = ?`,
 		project, principal,
-	).Scan(&canRead, &canAppend)
+	).Scan(&canRead, &canAppend, &canManage)
 	if err == sql.ErrNoRows {
-		return false, false, nil
+		return false, false, false, nil
 	}
 	if err != nil {
-		return false, false, fmt.Errorf("read project access: %w", err)
+		return false, false, false, fmt.Errorf("read project access: %w", err)
 	}
-	return canRead == 1, canAppend == 1, nil
+	return canRead == 1, canAppend == 1, canManage == 1, nil
 }
 
 func (s *FeedStore) ProjectACLCount(ctx context.Context, project string) (int, error) {

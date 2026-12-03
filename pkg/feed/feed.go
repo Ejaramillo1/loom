@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 
 	"google.golang.org/protobuf/encoding/protojson"
 
@@ -112,13 +113,14 @@ type Store interface {
 	// the operation it describes).
 	RecordAudit(ctx context.Context, principal, project, operation, eventID, outcome, errorCode string) error
 
-	// GrantProjectAccess upserts the read/append rights of a principal on a
-	// project. Authorization (who may grant) is enforced by the Ledger, not here.
-	GrantProjectAccess(ctx context.Context, project, target string, canRead, canAppend bool) error
+	// GrantProjectAccess upserts the read/append/manage rights of a principal
+	// on a project. Authorization (who may grant) is enforced by the Ledger.
+	GrantProjectAccess(ctx context.Context, project, target string, canRead, canAppend, canManage bool) error
 
-	// ProjectAccess returns the caller's rights on a project (false,false when
-	// no row exists).
-	ProjectAccess(ctx context.Context, principal, project string) (canRead, canAppend bool, err error)
+	// ProjectAccess returns the caller's rights on a project (all false when
+	// no row exists). canManage is the owner/grant right, distinct from
+	// canAppend.
+	ProjectAccess(ctx context.Context, principal, project string) (canRead, canAppend, canManage bool, err error)
 
 	// ProjectACLCount returns how many principals hold rights on a project
 	// (0 means the project is new and the next grant creates it).
@@ -156,20 +158,28 @@ func (l *Ledger) GrantAccess(ctx context.Context, principal, project, target str
 	if project == "" || target == "" {
 		return fmt.Errorf("%w: project and principal are required", ErrValidation)
 	}
-	_, callerAppend, err := l.store.ProjectAccess(ctx, principal, project)
+	_, _, canManage, err := l.store.ProjectAccess(ctx, principal, project)
 	if err != nil {
 		return err
 	}
-	if !callerAppend {
+	if !canManage {
+		// New project (no ACL rows): the first grant creates it and makes the
+		// caller its owner. The first grant must be the caller self-granting.
 		count, err := l.store.ProjectACLCount(ctx, project)
 		if err != nil {
 			return err
 		}
-		if count > 0 {
+		if count > 0 || target != principal {
 			return ErrForbidden
 		}
+		if err := l.store.GrantProjectAccess(ctx, project, principal, true, true, true); err != nil {
+			return err
+		}
+		_ = l.store.RecordAudit(ctx, principal, project, "grant_access", principal, "ok", "")
+		return nil
 	}
-	if err := l.store.GrantProjectAccess(ctx, project, target, canRead, canAppend); err != nil {
+	// Owner: grant/revoke the target's read/append rights (never manage).
+	if err := l.store.GrantProjectAccess(ctx, project, target, canRead, canAppend, false); err != nil {
 		return err
 	}
 	_ = l.store.RecordAudit(ctx, principal, project, "grant_access", target, "ok", "")
@@ -236,25 +246,34 @@ func NewEventID() (string, error) {
 	return "evt_" + hex.EncodeToString(b[:]), nil
 }
 
-// DecodeCursor parses an opaque cursor back into a sequence. "" means start.
-// The cursor is the decimal string of the last-seen sequence.
-func DecodeCursor(cursor string) (int64, error) {
+// DecodeCursor parses an opaque cursor "<last_seq>:<snapshot_watermark>" back
+// into its two parts. "" means start (0, 0). Carrying the snapshot boundary in
+// the cursor lets a replay page over a fixed snapshot.
+func DecodeCursor(cursor string) (lastSeq, snapshot int64, err error) {
 	if cursor == "" {
-		return 0, nil
+		return 0, 0, nil
 	}
-	n, err := strconv.ParseInt(cursor, 10, 64)
-	if err != nil || n < 0 {
-		return 0, ErrInvalidCursor
+	lastStr, snapStr, ok := strings.Cut(cursor, ":")
+	if !ok {
+		return 0, 0, ErrInvalidCursor
 	}
-	return n, nil
+	lastSeq, err = strconv.ParseInt(lastStr, 10, 64)
+	if err != nil || lastSeq < 0 {
+		return 0, 0, ErrInvalidCursor
+	}
+	snapshot, err = strconv.ParseInt(snapStr, 10, 64)
+	if err != nil || snapshot < 0 || lastSeq > snapshot {
+		return 0, 0, ErrInvalidCursor
+	}
+	return lastSeq, snapshot, nil
 }
 
-// EncodeCursor renders a last-seen sequence as an opaque cursor.
-func EncodeCursor(seq int64) string {
-	if seq <= 0 {
+// EncodeCursor renders (last_seq, snapshot_watermark) as an opaque cursor.
+func EncodeCursor(lastSeq, snapshot int64) string {
+	if snapshot <= 0 {
 		return ""
 	}
-	return strconv.FormatInt(seq, 10)
+	return strconv.FormatInt(lastSeq, 10) + ":" + strconv.FormatInt(snapshot, 10)
 }
 
 // Append validates and commits one event. The author is server-derived from
@@ -278,7 +297,7 @@ func (l *Ledger) Append(ctx context.Context, principal string, req *loomv1.Appen
 	}
 
 	// Access control: the principal must hold append rights on the project.
-	_, canAppend, err := l.store.ProjectAccess(ctx, principal, ev.ProjectId)
+	_, canAppend, _, err := l.store.ProjectAccess(ctx, principal, ev.ProjectId)
 	if err != nil {
 		return nil, err
 	}
@@ -334,14 +353,14 @@ func (l *Ledger) Read(ctx context.Context, principal string, req *loomv1.ReadFee
 		return nil, fmt.Errorf("%w: project is required", ErrValidation)
 	}
 	// Access control: the principal must hold read rights on the project.
-	canRead, _, err := l.store.ProjectAccess(ctx, principal, req.Project)
+	canRead, _, _, err := l.store.ProjectAccess(ctx, principal, req.Project)
 	if err != nil {
 		return nil, err
 	}
 	if !canRead {
 		return nil, ErrForbidden
 	}
-	after, err := DecodeCursor(req.Cursor)
+	after, snapshot, err := DecodeCursor(req.Cursor)
 	if err != nil {
 		return nil, err
 	}
@@ -353,14 +372,18 @@ func (l *Ledger) Read(ctx context.Context, principal string, req *loomv1.ReadFee
 		limit = 100
 	}
 
-	// Snapshot boundary: capture the high-water mark first so this page is a
-	// consistent snapshot. Events committed after it appear in a later read,
-	// never interleaved into this page.
-	watermark, err := l.store.MaxSeq(ctx, req.Project)
-	if err != nil {
-		return nil, err
+	// Snapshot boundary: capture a fresh high-water mark only when starting
+	// (empty cursor) or when the previous snapshot was fully consumed
+	// (after == snapshot). Otherwise the boundary carried in the cursor is
+	// preserved across pages, so an event committed mid-replay appears on the
+	// next refresh, never inside the in-flight replay.
+	if after == snapshot {
+		snapshot, err = l.store.MaxSeq(ctx, req.Project)
+		if err != nil {
+			return nil, err
+		}
 	}
-	events, err := l.store.ReadPage(ctx, req.Project, after, watermark, limit)
+	events, err := l.store.ReadPage(ctx, req.Project, after, snapshot, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -382,13 +405,10 @@ func (l *Ledger) Read(ctx context.Context, principal string, req *loomv1.ReadFee
 		lastSeq = e.Seq
 	}
 
-	// Preserve the cursor across an empty refresh so polling can continue from
-	// the same boundary; advance it only when events were returned.
-	nextCursor := EncodeCursor(after)
-	if len(events) > 0 {
-		nextCursor = EncodeCursor(lastSeq)
-	}
-	hasMore := int32(len(events)) == limit && lastSeq < watermark
+	// Carry both the last-seen sequence and the snapshot boundary through
+	// pagination and across an empty refresh.
+	nextCursor := EncodeCursor(lastSeq, snapshot)
+	hasMore := int32(len(events)) == limit && lastSeq < snapshot
 
 	var firstSeq, lastSeqStr string
 	if len(out) > 0 {
@@ -402,7 +422,7 @@ func (l *Ledger) Read(ctx context.Context, principal string, req *loomv1.ReadFee
 		Events:                out,
 		NextCursor:            nextCursor,
 		HasMore:               hasMore,
-		SnapshotHighWatermark: strconv.FormatInt(watermark, 10),
+		SnapshotHighWatermark: strconv.FormatInt(snapshot, 10),
 		Coverage: &loomv1.FeedCoverage{
 			Contiguous: true,
 			FirstSeq:   firstSeq,

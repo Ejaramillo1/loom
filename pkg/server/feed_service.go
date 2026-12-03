@@ -23,6 +23,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/pkg/backends/supabase"
 	"github.com/teradata-labs/loom/pkg/feed"
 	"github.com/teradata-labs/loom/pkg/types"
 )
@@ -86,9 +87,15 @@ func (s *FeedServiceImpl) GrantAccess(ctx context.Context, req *loomv1.GrantAcce
 	return &loomv1.GrantAccessResponse{Ok: true}, nil
 }
 
-// requirePrincipal extracts the authenticated principal and refuses the
-// unauthenticated fallback: the feed never attributes work to a default user.
+// requirePrincipal extracts the authenticated principal and refuses both the
+// unauthenticated fallback and the caller-supplied x-user-id path: the feed
+// only accepts a principal whose JWT was verified by the Supabase
+// authenticator, which attaches claims to the context. The legacy x-user-id
+// header and the default-user fallback set no claims.
 func requirePrincipal(ctx context.Context) (string, error) {
+	if _, ok := supabase.JWTFromContext(ctx); !ok {
+		return "", status.Error(codes.Unauthenticated, "verified authentication required")
+	}
 	p := types.UserIDFromContext(ctx)
 	if p == "" {
 		return "", status.Error(codes.Unauthenticated, "authentication required")

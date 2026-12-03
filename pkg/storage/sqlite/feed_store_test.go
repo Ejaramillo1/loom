@@ -99,7 +99,7 @@ func TestFeedLedger_AppendDedupConflictRead(t *testing.T) {
 	require.Equal(t, "2", read.SnapshotHighWatermark)
 
 	// Cursor paging: from "1" -> only the second event.
-	read2, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "my-ai-journey", Cursor: "1", Limit: 50})
+	read2, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "my-ai-journey", Cursor: "1:2", Limit: 50})
 	require.NoError(t, err)
 	require.Len(t, read2.Events, 1)
 	require.Equal(t, "2", read2.Events[0].ProjectSeq)
@@ -212,21 +212,21 @@ func TestFeedLedger_ReplayStableAcrossSnapshotBoundary(t *testing.T) {
 	p1, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Limit: 3})
 	require.NoError(t, err)
 	require.Len(t, p1.Events, 3)
-	require.Equal(t, "3", p1.NextCursor)
+	require.Equal(t, "3:5", p1.NextCursor)
 	require.True(t, p1.HasMore)
 
 	// Page 2: cursor 3 -> seq 4,5; no more within the snapshot.
-	p2, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "3", Limit: 3})
+	p2, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "3:5", Limit: 3})
 	require.NoError(t, err)
 	require.Len(t, p2.Events, 2)
-	require.Equal(t, "5", p2.NextCursor)
+	require.Equal(t, "5:5", p2.NextCursor)
 	require.False(t, p2.HasMore)
 
 	// Empty refresh: cursor 5 -> no events, but the cursor is PRESERVED.
-	empty, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "5", Limit: 3})
+	empty, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "5:5", Limit: 3})
 	require.NoError(t, err)
 	require.Len(t, empty.Events, 0)
-	require.Equal(t, "5", empty.NextCursor)
+	require.Equal(t, "5:5", empty.NextCursor)
 
 	// Event 6 arrives after the replay through 5.
 	_, err = ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{
@@ -235,11 +235,55 @@ func TestFeedLedger_ReplayStableAcrossSnapshotBoundary(t *testing.T) {
 	require.NoError(t, err)
 
 	// Next refresh: cursor 5 -> seq 6 appears exactly once.
-	p3, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "5", Limit: 3})
+	p3, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "5:5", Limit: 3})
 	require.NoError(t, err)
 	require.Len(t, p3.Events, 1)
 	require.Equal(t, "6", p3.Events[0].ProjectSeq)
-	require.Equal(t, "6", p3.NextCursor)
+	require.Equal(t, "6:6", p3.NextCursor)
+}
+
+func TestFeedLedger_ReplayBoundaryCarriedAcrossPages(t *testing.T) {
+	db := migratedDB(t)
+	ledger := feed.NewLedger(NewFeedStore(db))
+	ctx := context.Background()
+	const principal = "hilo"
+	grant(t, ledger, ctx, principal, "proj")
+
+	// Seed 1..5.
+	for i := 0; i < 5; i++ {
+		_, err := ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{
+			Event: newFeedEvent("proj", "post"), IdempotencyKey: fmt.Sprintf("k%d", i),
+		})
+		require.NoError(t, err)
+	}
+
+	// Page 1 establishes the snapshot (1..5), returns 1..3.
+	p1, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Limit: 3})
+	require.NoError(t, err)
+	require.Len(t, p1.Events, 3)
+	require.Equal(t, "3:5", p1.NextCursor)
+
+	// Event 6 commits BETWEEN page 1 and page 2.
+	_, err = ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{
+		Event: newFeedEvent("proj", "post"), IdempotencyKey: "k5",
+	})
+	require.NoError(t, err)
+
+	// Page 2 carries the SAME snapshot (5), so it returns 4,5 — not 6.
+	p2, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "3:5", Limit: 3})
+	require.NoError(t, err)
+	require.Len(t, p2.Events, 2)
+	require.Equal(t, "4", p2.Events[0].ProjectSeq)
+	require.Equal(t, "5", p2.Events[1].ProjectSeq)
+	require.Equal(t, "5:5", p2.NextCursor)
+
+	// Re-reading from the returned cursor advances to a fresh snapshot and
+	// surfaces event 6 exactly once — no duplicate of 4,5.
+	p3, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "5:5", Limit: 3})
+	require.NoError(t, err)
+	require.Len(t, p3.Events, 1)
+	require.Equal(t, "6", p3.Events[0].ProjectSeq)
+	require.Equal(t, "6:6", p3.NextCursor)
 }
 
 func TestFeedLedger_Authorization(t *testing.T) {
