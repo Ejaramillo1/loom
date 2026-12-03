@@ -20,8 +20,10 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"time"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+	"github.com/teradata-labs/loom/internal/sqlitedriver"
 	"github.com/teradata-labs/loom/pkg/feed"
 )
 
@@ -41,6 +43,26 @@ func NewFeedStore(db *sql.DB) *FeedStore {
 var _ feed.Store = (*FeedStore)(nil)
 
 func (s *FeedStore) Append(ctx context.Context, principal, project, eventID, contentHash, idempotencyKey string, envelope []byte) (*feed.Receipt, error) {
+	// SQLite's busy_timeout does not resolve SQLITE_BUSY_SNAPSHOT, which a
+	// deferred transaction hits when its snapshot is stale by the time it first
+	// writes. Retry the complete transaction on busy contention with a bounded,
+	// increasing backoff; every other error (conflict, validation, storage)
+	// short-circuits immediately.
+	const maxAttempts = 10
+	for attempt := 1; ; attempt++ {
+		receipt, err := s.appendOnce(ctx, principal, project, eventID, contentHash, idempotencyKey, envelope)
+		if err == nil || !sqlitedriver.IsBusy(err) || attempt >= maxAttempts {
+			return receipt, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Duration(attempt) * 5 * time.Millisecond):
+		}
+	}
+}
+
+func (s *FeedStore) appendOnce(ctx context.Context, principal, project, eventID, contentHash, idempotencyKey string, envelope []byte) (*feed.Receipt, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("begin feed append transaction: %w", err)

@@ -17,6 +17,7 @@ package sqlite
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -271,6 +272,77 @@ func TestFeedLedger_RegisterEvidenceConflictAndDigestValidation(t *testing.T) {
 	badHex.EvidenceID = "evd-3"
 	badHex.SHA256 = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
 	require.ErrorIs(t, ledger.RegisterEvidence(ctx, "hilo", badHex), feed.ErrValidation)
+}
+
+func TestFeedLedger_AppendConcurrentDistinctKeys(t *testing.T) {
+	db := migratedDB(t)
+	db.SetMaxOpenConns(16)
+	ledger := feed.NewLedger(NewFeedStore(db))
+	ctx := context.Background()
+	grant(t, ledger, ctx, "hilo", "proj")
+
+	const n = 16
+	start := make(chan struct{})
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, errs[i] = ledger.Append(ctx, "hilo", &loomv1.AppendFeedRequest{
+				Event: newFeedEvent("proj", "post"), IdempotencyKey: fmt.Sprintf("key-%d", i),
+			})
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		require.NoErrorf(t, err, "append %d: %v", i, err)
+	}
+	var count int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM feed_events WHERE project = 'proj'`).Scan(&count))
+	require.Equal(t, n, count)
+}
+
+func TestFeedLedger_AppendConcurrentIdenticalRetries(t *testing.T) {
+	db := migratedDB(t)
+	db.SetMaxOpenConns(16)
+	ledger := feed.NewLedger(NewFeedStore(db))
+	ctx := context.Background()
+	grant(t, ledger, ctx, "hilo", "proj")
+
+	const n = 16
+	start := make(chan struct{})
+	resps := make([]*loomv1.AppendFeedResponse, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			resps[i], errs[i] = ledger.Append(ctx, "hilo", &loomv1.AppendFeedRequest{
+				Event: newFeedEvent("proj", "post"), IdempotencyKey: "same-key",
+			})
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		require.NoErrorf(t, err, "append %d: %v", i, err)
+	}
+	var count int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM feed_events WHERE project = 'proj'`).Scan(&count))
+	require.Equal(t, 1, count)
+
+	eventID := resps[0].Receipt.EventId
+	require.NotEmpty(t, eventID)
+	for i := 1; i < n; i++ {
+		require.Equal(t, eventID, resps[i].Receipt.EventId)
+	}
 }
 
 func TestFeedLedger_ReplayStableAcrossSnapshotBoundary(t *testing.T) {
