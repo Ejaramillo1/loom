@@ -97,6 +97,7 @@ func TestHITLHTTPRespondRecordsOnlyWonCAS(t *testing.T) {
 }
 
 type noWriteHITLStore struct{ shuttle.HumanRequestStore }
+
 func (s noWriteHITLStore) RespondToRequest(_ context.Context, _, _, _, _ string, _ map[string]interface{}) error {
 	return nil // emulate a lost CAS write
 }
