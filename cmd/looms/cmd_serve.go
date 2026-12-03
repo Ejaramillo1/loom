@@ -3866,6 +3866,15 @@ func runServe(cmd *cobra.Command, args []string) {
 		if hitlStore != nil {
 			httpSrv.SetHumanRequestStore(hitlStore)
 		}
+		// The HITL response endpoint bypasses the gRPC interceptors because
+		// it writes to the store directly. Require an explicit operator secret
+		// rather than exposing an unauthenticated approval path.
+		if token := os.Getenv("LOOM_HITL_HTTP_TOKEN"); len(token) >= 32 {
+			httpSrv.SetHumanRequestToken(token)
+			logger.Info("HITL HTTP responses enabled with dedicated bearer authentication")
+		} else {
+			logger.Info("HITL HTTP responses disabled; set LOOM_HITL_HTTP_TOKEN (minimum 32 bytes) to opt in")
+		}
 
 		// Wire UI apps to HTTP endpoint for browser access
 		if uiRegistry != nil && uiRegistry.Count() > 0 {
