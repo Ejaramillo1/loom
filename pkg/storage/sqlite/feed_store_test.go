@@ -24,6 +24,7 @@ import (
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/feed"
+	"github.com/teradata-labs/loom/pkg/observability"
 )
 
 func newFeedEvent(project, eventType string) *loomv1.FeedEvent {
@@ -320,4 +321,99 @@ func TestFeedLedger_Authorization(t *testing.T) {
 
 	// ari (read-only) cannot grant others.
 	require.ErrorIs(t, ledger.GrantAccess(ctx, "ari", "proj", "mallory", true, true), feed.ErrForbidden)
+}
+
+// injectAppendStore wraps a feed.Store and runs inject once during ReadPage,
+// simulating an event that commits between the snapshot capture (MaxSeq) and
+// the page read.
+type injectAppendStore struct {
+	feed.Store
+	inject func()
+}
+
+func (s *injectAppendStore) ReadPage(ctx context.Context, project string, after, through int64, limit int32) ([]feed.Event, error) {
+	if s.inject != nil {
+		s.inject()
+		s.inject = nil
+	}
+	return s.Store.ReadPage(ctx, project, after, through, limit)
+}
+
+func TestFeedLedger_InsertDuringReadExcludedFromPage(t *testing.T) {
+	db := migratedDB(t)
+	real := NewFeedStore(db)
+	store := &injectAppendStore{Store: real}
+	ledger := feed.NewLedger(store)
+	ctx := context.Background()
+	const principal = "hilo"
+	grant(t, ledger, ctx, principal, "proj")
+
+	for i := 0; i < 5; i++ {
+		_, err := ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{
+			Event: newFeedEvent("proj", "post"), IdempotencyKey: fmt.Sprintf("k%d", i),
+		})
+		require.NoError(t, err)
+	}
+
+	// Inject an append during the first ReadPage: after MaxSeq captured the
+	// snapshot (5), before the page is read. It must be excluded from this page.
+	store.inject = func() {
+		_, err := ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{
+			Event: newFeedEvent("proj", "post"), IdempotencyKey: "k5",
+		})
+		require.NoError(t, err)
+	}
+
+	p1, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Limit: 3})
+	require.NoError(t, err)
+	require.Len(t, p1.Events, 3)
+	for _, e := range p1.Events {
+		require.NotEqual(t, "6", e.ProjectSeq)
+	}
+	require.Equal(t, "3:5", p1.NextCursor)
+
+	// Page 2 (same snapshot) returns 4,5 only.
+	p2, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "3:5", Limit: 3})
+	require.NoError(t, err)
+	require.Len(t, p2.Events, 2)
+	require.Equal(t, "4", p2.Events[0].ProjectSeq)
+	require.Equal(t, "5", p2.Events[1].ProjectSeq)
+
+	// Next refresh surfaces 6 exactly once.
+	p3, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "5:5", Limit: 3})
+	require.NoError(t, err)
+	require.Len(t, p3.Events, 1)
+	require.Equal(t, "6", p3.Events[0].ProjectSeq)
+}
+
+func TestFeedUpgrade_ACLMigrationAppliesOnExistingDB(t *testing.T) {
+	db := migratedDB(t) // fully migrated (000016)
+
+	mig, err := NewMigrator(db, observability.NewNoOpTracer())
+	require.NoError(t, err)
+
+	// Simulate a DB created by the previous commit: roll back 000016 (the ACL).
+	require.NoError(t, mig.MigrateDown(context.Background(), 1))
+	v, err := mig.CurrentVersion(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 15, v)
+
+	// The ACL table is gone at the old version.
+	var n int
+	require.Error(t, db.QueryRow(`SELECT COUNT(*) FROM feed_project_acl`).Scan(&n))
+
+	// Upgrading applies 000016, bringing the ACL table back.
+	require.NoError(t, mig.MigrateUp(context.Background()))
+	v, err = mig.CurrentVersion(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 16, v)
+
+	// And the ACL works end-to-end after the upgrade.
+	ledger := feed.NewLedger(NewFeedStore(db))
+	ctx := context.Background()
+	require.NoError(t, ledger.GrantAccess(ctx, "hilo", "proj", "hilo", true, true))
+	_, err = ledger.Append(ctx, "hilo", &loomv1.AppendFeedRequest{
+		Event: newFeedEvent("proj", "post"), IdempotencyKey: "k1",
+	})
+	require.NoError(t, err)
 }
