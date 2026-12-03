@@ -406,41 +406,48 @@ streamWeave('test', '');
 5. **Method Restrictions**: Only allow methods your API uses
 6. **Regular Updates**: Keep Loom updated for security patches
 
-## Stored HITL response endpoint (opt-in)
+## Stored HITL response endpoint (authenticated)
 
-The HTTP endpoint `POST /v1/human-requests/{request_id}:respond` writes an answer to a
-**pending, non-expired** human-in-the-loop request. Because this handler calls
-the HITL store directly rather than passing through the gRPC authorization
-interceptors, it is **disabled by default**.
+`POST /v1/human-requests/{request_id}:respond` writes an answer to a pending,
+non-expired human-in-the-loop request. The handler accesses the store directly
+instead of using the gRPC interceptors, so it implements its own authentication.
+It requires TLS or a loopback connection (including a same-host reverse proxy
+that terminates TLS). Do not expose direct plaintext HTTP to remote callers.
 
-To enable it, set `LOOM_HITL_HTTP_TOKEN` in the server process environment to
-a randomly generated secret at least 32 bytes long. Callers must supply
-`Authorization: Bearer <secret>`, and requests must arrive over TLS or through
-a loopback connection (including a same-host reverse proxy terminating TLS).
-Do **not** send the secret over plaintext remote HTTP, commit it to source
-control, embed it in public browser assets, or store it in browser local storage.
+**SQLite (single-tenant).** Disabled by default. Opt in by setting
+`LOOM_HITL_HTTP_TOKEN` to a randomly generated secret of at least 32 bytes in
+the server process. Send it as `Authorization: Bearer <secret>`. The bearer is an
+operator credential: anyone possessing it can decide any visible SQLite hold.
+Do not commit it, embed it in browser code, or store it in browser local storage.
 
 ```bash
-# Illustrative local-only request after configuring the same token on the server.
+# Local-only example; configure the same token on the server process first.
 curl --fail-with-body -X POST http://127.0.0.1:8080/v1/human-requests/REQUEST_ID:respond \
   -H "Authorization: Bearer $LOOM_HITL_HTTP_TOKEN" \
   -H "Content-Type: application/json" \
   --data '{"status":"approved","response":"approved after review"}'
 ```
 
-The status must be exactly `approved`, `rejected`, or `responded`. Parked
-turns require `ResumeChat` and cannot be answered by a store write. Already
-decided or expired requests return `409 Conflict`. A successful `200`
-means the store was read back and the server verified that this particular
-request's response won the atomic resolution race. The audit field
-`responded_by` records a unique HTTP operation marker, **not** an authenticated
-human identity. The dedicated token grants **operator-level approval authority
-over requests visible to the configured store**; it is not a per-user
-authorization scheme. Keep it out of general client applications.
+**PostgreSQL (tenant-scoped).** Requires `server.auth.enabled` with a working
+Supabase JWT validator. The HTTP endpoint accepts the same JWT bearer
+authorization as gRPC, injects the verified subject into the database request
+context, and relies on PostgreSQL RLS to constrain the visible rows to that
+subject. Even if gRPC is configured with optional auth, this endpoint rejects
+missing JWT identities. The `LOOM_HITL_HTTP_TOKEN` operator token is **not**
+accepted on this backend because it does not carry a tenant identity. With
+JWT authentication disabled, the endpoint stays disabled for PostgreSQL.
 
-This endpoint does not accept a Supabase JWT as a substitute for the dedicated
-operator token. A multi-tenant or end-user approval UI needs a separate,
-explicitly reviewed identity and authorization design before being exposed.
+The status must be exactly `approved`, `rejected`, or `responded`. Parked
+turns require `ResumeChat`; this store-write endpoint cannot resume them.
+Already decided or expired requests return `409 Conflict`. The responder
+reads the row back and checks a unique writer marker so a losing concurrent
+write cannot be misreported as a successful decision. For tenant JWT calls,
+the `responded_by` audit marker includes the verified user subject; for
+SQLite token calls it identifies an HTTP operator operation, not an individual.
+
+This endpoint does not itself implement task-level approval roles or delegated
+review permissions. A future multi-user approval UI must not infer such rights
+from possession of a tenant JWT alone.
 
 ## Related Documentation
 
