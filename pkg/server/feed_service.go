@@ -28,8 +28,9 @@ import (
 )
 
 // FeedServiceImpl implements the loomv1.FeedServiceServer gRPC interface.
-// It delegates to the feed.Ledger and derives the author from the
-// authenticated principal, never from the request body.
+// It delegates to the feed.Ledger, derives the author from the authenticated
+// principal (never the request body), and enforces per-project read/append
+// rights.
 type FeedServiceImpl struct {
 	loomv1.UnimplementedFeedServiceServer
 	ledger *feed.Ledger
@@ -46,7 +47,10 @@ func NewFeedServiceImpl(ledger *feed.Ledger, logger *zap.Logger) *FeedServiceImp
 
 // AppendFeed commits one event to a project's log.
 func (s *FeedServiceImpl) AppendFeed(ctx context.Context, req *loomv1.AppendFeedRequest) (*loomv1.AppendFeedResponse, error) {
-	principal := types.UserIDOrDefault(ctx)
+	principal, err := requirePrincipal(ctx)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := s.ledger.Append(ctx, principal, req)
 	if err != nil {
 		return nil, feedStatusError(err)
@@ -56,16 +60,47 @@ func (s *FeedServiceImpl) AppendFeed(ctx context.Context, req *loomv1.AppendFeed
 
 // ReadFeed returns one page of a project's committed events.
 func (s *FeedServiceImpl) ReadFeed(ctx context.Context, req *loomv1.ReadFeedRequest) (*loomv1.ReadFeedResponse, error) {
-	resp, err := s.ledger.Read(ctx, req)
+	principal, err := requirePrincipal(ctx)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.ledger.Read(ctx, principal, req)
 	if err != nil {
 		return nil, feedStatusError(err)
 	}
 	return resp, nil
 }
 
+// GrantAccess grants read/append rights on a project to a principal.
+func (s *FeedServiceImpl) GrantAccess(ctx context.Context, req *loomv1.GrantAccessRequest) (*loomv1.GrantAccessResponse, error) {
+	principal, err := requirePrincipal(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if req == nil || req.Project == "" || req.Principal == "" {
+		return nil, status.Error(codes.InvalidArgument, "project and principal are required")
+	}
+	if err := s.ledger.GrantAccess(ctx, principal, req.Project, req.Principal, req.CanRead, req.CanAppend); err != nil {
+		return nil, feedStatusError(err)
+	}
+	return &loomv1.GrantAccessResponse{Ok: true}, nil
+}
+
+// requirePrincipal extracts the authenticated principal and refuses the
+// unauthenticated fallback: the feed never attributes work to a default user.
+func requirePrincipal(ctx context.Context) (string, error) {
+	p := types.UserIDFromContext(ctx)
+	if p == "" {
+		return "", status.Error(codes.Unauthenticated, "authentication required")
+	}
+	return p, nil
+}
+
 // feedStatusError maps feed domain errors to gRPC status codes.
 func feedStatusError(err error) error {
 	switch {
+	case errors.Is(err, feed.ErrForbidden):
+		return status.Error(codes.PermissionDenied, err.Error())
 	case errors.Is(err, feed.ErrConflict):
 		return status.Error(codes.AlreadyExists, err.Error())
 	case errors.Is(err, feed.ErrInvalidCursor), errors.Is(err, feed.ErrValidation):

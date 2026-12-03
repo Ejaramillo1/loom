@@ -16,6 +16,7 @@ package sqlite
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -42,11 +43,20 @@ func newFeedEvent(project, eventType string) *loomv1.FeedEvent {
 	}
 }
 
+// grant gives a principal read+append on a project (self-grant, creating the
+// project on first use), for test setup.
+func grant(t *testing.T, ledger *feed.Ledger, ctx context.Context, principal, project string) {
+	t.Helper()
+	require.NoError(t, ledger.GrantAccess(ctx, principal, project, principal, true, true))
+}
+
 func TestFeedLedger_AppendDedupConflictRead(t *testing.T) {
 	db := migratedDB(t)
 	ledger := feed.NewLedger(NewFeedStore(db))
 	ctx := context.Background()
 	const principal = "hilo"
+	grant(t, ledger, ctx, principal, "my-ai-journey")
+	require.NoError(t, ledger.GrantAccess(ctx, principal, "my-ai-journey", "ari", true, true))
 
 	req := &loomv1.AppendFeedRequest{Event: newFeedEvent("my-ai-journey", "post"), IdempotencyKey: "k1"}
 
@@ -79,7 +89,7 @@ func TestFeedLedger_AppendDedupConflictRead(t *testing.T) {
 	require.Equal(t, "2", resp3.Receipt.ProjectSeq)
 
 	// Read: ascending sequence order, server-derived author, watermark.
-	read, err := ledger.Read(ctx, &loomv1.ReadFeedRequest{Project: "my-ai-journey", Limit: 50})
+	read, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "my-ai-journey", Limit: 50})
 	require.NoError(t, err)
 	require.Len(t, read.Events, 2)
 	require.Equal(t, "1", read.Events[0].ProjectSeq)
@@ -89,13 +99,13 @@ func TestFeedLedger_AppendDedupConflictRead(t *testing.T) {
 	require.Equal(t, "2", read.SnapshotHighWatermark)
 
 	// Cursor paging: from "1" -> only the second event.
-	read2, err := ledger.Read(ctx, &loomv1.ReadFeedRequest{Project: "my-ai-journey", Cursor: "1", Limit: 50})
+	read2, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "my-ai-journey", Cursor: "1", Limit: 50})
 	require.NoError(t, err)
 	require.Len(t, read2.Events, 1)
 	require.Equal(t, "2", read2.Events[0].ProjectSeq)
 
 	// Invalid cursor -> validation error.
-	_, err = ledger.Read(ctx, &loomv1.ReadFeedRequest{Project: "my-ai-journey", Cursor: "not-a-number"})
+	_, err = ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "my-ai-journey", Cursor: "not-a-number"})
 	require.ErrorIs(t, err, feed.ErrInvalidCursor)
 }
 
@@ -134,6 +144,8 @@ func TestFeedLedger_EvidenceACLAndAudit(t *testing.T) {
 	ledger := feed.NewLedger(NewFeedStore(db))
 	ctx := context.Background()
 	const principal = "hilo"
+	grant(t, ledger, ctx, principal, "proj-a")
+	grant(t, ledger, ctx, principal, "proj-b")
 
 	require.NoError(t, ledger.RegisterEvidence(ctx, principal, feed.Evidence{
 		EvidenceID: "evd-1", Project: "proj-a", Version: "1",
@@ -167,7 +179,7 @@ func TestFeedLedger_EvidenceACLAndAudit(t *testing.T) {
 
 	// Audit: register_evidence (ok) + append k1 (ok) = 2 ok entries.
 	var okCount int
-	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM feed_audit WHERE outcome = 'ok'`).Scan(&okCount))
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM feed_audit WHERE outcome = 'ok' AND operation IN ('register_evidence','append')`).Scan(&okCount))
 	require.Equal(t, 2, okCount)
 
 	// A same-key, different-content retry is a conflict and is audited.
@@ -179,4 +191,89 @@ func TestFeedLedger_EvidenceACLAndAudit(t *testing.T) {
 	var conflictCount int
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM feed_audit WHERE outcome = 'conflict'`).Scan(&conflictCount))
 	require.Equal(t, 1, conflictCount)
+}
+
+func TestFeedLedger_ReplayStableAcrossSnapshotBoundary(t *testing.T) {
+	db := migratedDB(t)
+	ledger := feed.NewLedger(NewFeedStore(db))
+	ctx := context.Background()
+	const principal = "hilo"
+	grant(t, ledger, ctx, principal, "proj")
+
+	// Seed events 1..5.
+	for i := 0; i < 5; i++ {
+		_, err := ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{
+			Event: newFeedEvent("proj", "post"), IdempotencyKey: fmt.Sprintf("k%d", i),
+		})
+		require.NoError(t, err)
+	}
+
+	// Page 1: cursor 0, limit 3 -> seq 1..3; has_more (3 < 5).
+	p1, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Limit: 3})
+	require.NoError(t, err)
+	require.Len(t, p1.Events, 3)
+	require.Equal(t, "3", p1.NextCursor)
+	require.True(t, p1.HasMore)
+
+	// Page 2: cursor 3 -> seq 4,5; no more within the snapshot.
+	p2, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "3", Limit: 3})
+	require.NoError(t, err)
+	require.Len(t, p2.Events, 2)
+	require.Equal(t, "5", p2.NextCursor)
+	require.False(t, p2.HasMore)
+
+	// Empty refresh: cursor 5 -> no events, but the cursor is PRESERVED.
+	empty, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "5", Limit: 3})
+	require.NoError(t, err)
+	require.Len(t, empty.Events, 0)
+	require.Equal(t, "5", empty.NextCursor)
+
+	// Event 6 arrives after the replay through 5.
+	_, err = ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{
+		Event: newFeedEvent("proj", "post"), IdempotencyKey: "k5",
+	})
+	require.NoError(t, err)
+
+	// Next refresh: cursor 5 -> seq 6 appears exactly once.
+	p3, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "5", Limit: 3})
+	require.NoError(t, err)
+	require.Len(t, p3.Events, 1)
+	require.Equal(t, "6", p3.Events[0].ProjectSeq)
+	require.Equal(t, "6", p3.NextCursor)
+}
+
+func TestFeedLedger_Authorization(t *testing.T) {
+	db := migratedDB(t)
+	ledger := feed.NewLedger(NewFeedStore(db))
+	ctx := context.Background()
+
+	// hilo creates the project (self-grant) and appends.
+	grant(t, ledger, ctx, "hilo", "proj")
+	_, err := ledger.Append(ctx, "hilo", &loomv1.AppendFeedRequest{
+		Event: newFeedEvent("proj", "post"), IdempotencyKey: "k1",
+	})
+	require.NoError(t, err)
+
+	// ari has no rights: read and append are both denied.
+	_, err = ledger.Read(ctx, "ari", &loomv1.ReadFeedRequest{Project: "proj", Limit: 10})
+	require.ErrorIs(t, err, feed.ErrForbidden)
+	_, err = ledger.Append(ctx, "ari", &loomv1.AppendFeedRequest{
+		Event: newFeedEvent("proj", "post"), IdempotencyKey: "k2",
+	})
+	require.ErrorIs(t, err, feed.ErrForbidden)
+
+	// hilo grants ari read-only.
+	require.NoError(t, ledger.GrantAccess(ctx, "hilo", "proj", "ari", true, false))
+
+	// ari can read but not append.
+	read, err := ledger.Read(ctx, "ari", &loomv1.ReadFeedRequest{Project: "proj", Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, read.Events, 1)
+	_, err = ledger.Append(ctx, "ari", &loomv1.AppendFeedRequest{
+		Event: newFeedEvent("proj", "post"), IdempotencyKey: "k3",
+	})
+	require.ErrorIs(t, err, feed.ErrForbidden)
+
+	// ari (read-only) cannot grant others.
+	require.ErrorIs(t, ledger.GrantAccess(ctx, "ari", "proj", "mallory", true, true), feed.ErrForbidden)
 }

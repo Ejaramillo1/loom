@@ -56,3 +56,14 @@ CREATE TABLE feed_audit (
     error_code  TEXT NOT NULL DEFAULT '',
     recorded_at TEXT NOT NULL
 );
+
+-- feed_project_acl: per-project read/append rights. A principal may read or
+-- append to a project only if a row grants that specific right. No row means
+-- no access.
+CREATE TABLE feed_project_acl (
+    project    TEXT NOT NULL,
+    principal  TEXT NOT NULL,
+    can_read   INTEGER NOT NULL DEFAULT 0,
+    can_append INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (project, principal)
+);

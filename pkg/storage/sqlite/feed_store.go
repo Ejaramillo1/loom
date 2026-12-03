@@ -112,10 +112,10 @@ func (s *FeedStore) receiptByEventID(ctx context.Context, tx *sql.Tx, eventID st
 	return &feed.Receipt{EventID: eventID, Seq: seq, ContentHash: hash}, nil
 }
 
-func (s *FeedStore) ReadPage(ctx context.Context, project string, after int64, limit int32) ([]feed.Event, error) {
+func (s *FeedStore) ReadPage(ctx context.Context, project string, after, through int64, limit int32) ([]feed.Event, error) {
 	q := `SELECT project, seq, event_id, content_hash, author, principal_kind, delegation_id, recorded_at, envelope
-	      FROM feed_events WHERE project = ? AND seq > ? ORDER BY seq ASC`
-	args := []any{project, after}
+	      FROM feed_events WHERE project = ? AND seq > ? AND seq <= ? ORDER BY seq ASC`
+	args := []any{project, after, through}
 	if limit > 0 {
 		q += " LIMIT ?"
 		args = append(args, limit)
@@ -209,4 +209,51 @@ func newAuditID() (string, error) {
 		return "", fmt.Errorf("generate audit id: %w", err)
 	}
 	return "aud_" + hex.EncodeToString(b[:]), nil
+}
+
+func (s *FeedStore) GrantProjectAccess(ctx context.Context, project, target string, canRead, canAppend bool) error {
+	read, appendv := 0, 0
+	if canRead {
+		read = 1
+	}
+	if canAppend {
+		appendv = 1
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO feed_project_acl (project, principal, can_read, can_append)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (project, principal) DO UPDATE SET
+			can_read = excluded.can_read,
+			can_append = excluded.can_append`,
+		project, target, read, appendv,
+	)
+	if err != nil {
+		return fmt.Errorf("grant project access: %w", err)
+	}
+	return nil
+}
+
+func (s *FeedStore) ProjectAccess(ctx context.Context, principal, project string) (bool, bool, error) {
+	var canRead, canAppend int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT can_read, can_append FROM feed_project_acl WHERE project = ? AND principal = ?`,
+		project, principal,
+	).Scan(&canRead, &canAppend)
+	if err == sql.ErrNoRows {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, fmt.Errorf("read project access: %w", err)
+	}
+	return canRead == 1, canAppend == 1, nil
+}
+
+func (s *FeedStore) ProjectACLCount(ctx context.Context, project string) (int, error) {
+	var count int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM feed_project_acl WHERE project = ?`, project,
+	).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count project acl: %w", err)
+	}
+	return count, nil
 }

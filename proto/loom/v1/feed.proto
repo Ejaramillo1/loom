@@ -45,6 +45,15 @@ service FeedService {
   rpc ReadFeed(ReadFeedRequest) returns (ReadFeedResponse) {
     option (google.api.http) = {get: "/v1/feed/{project}"};
   }
+
+  // GrantAccess grants read/append rights on a project to a principal.
+  // The caller must hold append rights on the project (or be creating it).
+  rpc GrantAccess(GrantAccessRequest) returns (GrantAccessResponse) {
+    option (google.api.http) = {
+      post: "/v1/feed:grant-access"
+      body: "*"
+    };
+  }
 }
 
 // FeedEvent is the envelope for one committed feed event. The event_id,
@@ -149,4 +158,16 @@ message FeedCoverage {
   string first_seq = 2;
   string last_seq = 3;
   int64 event_count = 4;
+}
+
+message GrantAccessRequest {
+  string project = 1;
+  string principal = 2;
+  bool can_read = 3;
+  bool can_append = 4;
+}
+
+message GrantAccessResponse {
+  bool ok = 1;
+  FeedError error = 2;
 }

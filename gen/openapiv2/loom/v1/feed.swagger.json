@@ -93,6 +93,39 @@
           "FeedService"
         ]
       }
+    },
+    "/v1/feed:grant-access": {
+      "post": {
+        "summary": "GrantAccess grants read/append rights on a project to a principal.\nThe caller must hold append rights on the project (or be creating it).",
+        "operationId": "FeedService_GrantAccess",
+        "responses": {
+          "200": {
+            "description": "A successful response.",
+            "schema": {
+              "$ref": "#/definitions/v1GrantAccessResponse"
+            }
+          },
+          "default": {
+            "description": "An unexpected error response.",
+            "schema": {
+              "$ref": "#/definitions/rpcStatus"
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": {
+              "$ref": "#/definitions/v1GrantAccessRequest"
+            }
+          }
+        ],
+        "tags": [
+          "FeedService"
+        ]
+      }
     }
   },
   "definitions": {
@@ -321,6 +354,34 @@
         }
       },
       "description": "FeedReceipt is the commit acknowledgment for one event."
+    },
+    "v1GrantAccessRequest": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "principal": {
+          "type": "string"
+        },
+        "canRead": {
+          "type": "boolean"
+        },
+        "canAppend": {
+          "type": "boolean"
+        }
+      }
+    },
+    "v1GrantAccessResponse": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "error": {
+          "$ref": "#/definitions/v1FeedError"
+        }
+      }
     },
     "v1ReadFeedResponse": {
       "type": "object",

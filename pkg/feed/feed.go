@@ -44,6 +44,10 @@ var ErrInvalidCursor = errors.New("feed cursor invalid")
 // storage failure or a same-key conflict).
 var ErrValidation = errors.New("feed validation error")
 
+// ErrForbidden marks an access-control failure: the authenticated principal
+// does not hold the required read or append right on the project.
+var ErrForbidden = errors.New("feed access denied")
+
 // Event is one committed feed event in storage shape.
 type Event struct {
 	Project        string
@@ -87,9 +91,11 @@ type Store interface {
 	// same-key, different-hash append returns ErrConflict.
 	Append(ctx context.Context, principal, project, eventID, contentHash, idempotencyKey string, envelope []byte) (*Receipt, error)
 
-	// ReadPage returns committed events for a project with seq > after,
+	// ReadPage returns committed events for a project with after < seq <= through,
 	// ordered by seq ascending, up to limit rows (limit <= 0 means no bound).
-	ReadPage(ctx context.Context, project string, after int64, limit int32) ([]Event, error)
+	// `through` is the snapshot boundary: events committed after it are not in
+	// this page.
+	ReadPage(ctx context.Context, project string, after, through int64, limit int32) ([]Event, error)
 
 	// MaxSeq returns the highest committed sequence for a project (0 if none).
 	MaxSeq(ctx context.Context, project string) (int64, error)
@@ -105,6 +111,18 @@ type Store interface {
 	// RecordAudit appends one operation-log entry (best-effort; never fails
 	// the operation it describes).
 	RecordAudit(ctx context.Context, principal, project, operation, eventID, outcome, errorCode string) error
+
+	// GrantProjectAccess upserts the read/append rights of a principal on a
+	// project. Authorization (who may grant) is enforced by the Ledger, not here.
+	GrantProjectAccess(ctx context.Context, project, target string, canRead, canAppend bool) error
+
+	// ProjectAccess returns the caller's rights on a project (false,false when
+	// no row exists).
+	ProjectAccess(ctx context.Context, principal, project string) (canRead, canAppend bool, err error)
+
+	// ProjectACLCount returns how many principals hold rights on a project
+	// (0 means the project is new and the next grant creates it).
+	ProjectACLCount(ctx context.Context, project string) (int, error)
 }
 
 // Ledger is the feed business logic over a Store.
@@ -128,6 +146,33 @@ func (l *Ledger) RegisterEvidence(ctx context.Context, principal string, ev Evid
 		return err
 	}
 	_ = l.store.RecordAudit(ctx, principal, ev.Project, "register_evidence", ev.EvidenceID, "ok", "")
+	return nil
+}
+
+// GrantAccess grants read/append rights on a project to target. The caller
+// must already hold append rights on the project, or be creating it (no ACL
+// rows yet, in which case the caller becomes the first owner).
+func (l *Ledger) GrantAccess(ctx context.Context, principal, project, target string, canRead, canAppend bool) error {
+	if project == "" || target == "" {
+		return fmt.Errorf("%w: project and principal are required", ErrValidation)
+	}
+	_, callerAppend, err := l.store.ProjectAccess(ctx, principal, project)
+	if err != nil {
+		return err
+	}
+	if !callerAppend {
+		count, err := l.store.ProjectACLCount(ctx, project)
+		if err != nil {
+			return err
+		}
+		if count > 0 {
+			return ErrForbidden
+		}
+	}
+	if err := l.store.GrantProjectAccess(ctx, project, target, canRead, canAppend); err != nil {
+		return err
+	}
+	_ = l.store.RecordAudit(ctx, principal, project, "grant_access", target, "ok", "")
 	return nil
 }
 
@@ -232,6 +277,15 @@ func (l *Ledger) Append(ctx context.Context, principal string, req *loomv1.Appen
 		return nil, fmt.Errorf("%w: author fields are server-assigned and must be empty", ErrValidation)
 	}
 
+	// Access control: the principal must hold append rights on the project.
+	_, canAppend, err := l.store.ProjectAccess(ctx, principal, ev.ProjectId)
+	if err != nil {
+		return nil, err
+	}
+	if !canAppend {
+		return nil, ErrForbidden
+	}
+
 	hash, err := ContentHash(ev)
 	if err != nil {
 		return nil, err
@@ -275,9 +329,17 @@ func (l *Ledger) Append(ctx context.Context, principal string, req *loomv1.Appen
 }
 
 // Read returns one page of a project's committed events in sequence order.
-func (l *Ledger) Read(ctx context.Context, req *loomv1.ReadFeedRequest) (*loomv1.ReadFeedResponse, error) {
+func (l *Ledger) Read(ctx context.Context, principal string, req *loomv1.ReadFeedRequest) (*loomv1.ReadFeedResponse, error) {
 	if req == nil || req.Project == "" {
 		return nil, fmt.Errorf("%w: project is required", ErrValidation)
+	}
+	// Access control: the principal must hold read rights on the project.
+	canRead, _, err := l.store.ProjectAccess(ctx, principal, req.Project)
+	if err != nil {
+		return nil, err
+	}
+	if !canRead {
+		return nil, ErrForbidden
 	}
 	after, err := DecodeCursor(req.Cursor)
 	if err != nil {
@@ -291,11 +353,14 @@ func (l *Ledger) Read(ctx context.Context, req *loomv1.ReadFeedRequest) (*loomv1
 		limit = 100
 	}
 
-	events, err := l.store.ReadPage(ctx, req.Project, after, limit)
+	// Snapshot boundary: capture the high-water mark first so this page is a
+	// consistent snapshot. Events committed after it appear in a later read,
+	// never interleaved into this page.
+	watermark, err := l.store.MaxSeq(ctx, req.Project)
 	if err != nil {
 		return nil, err
 	}
-	watermark, err := l.store.MaxSeq(ctx, req.Project)
+	events, err := l.store.ReadPage(ctx, req.Project, after, watermark, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -317,7 +382,9 @@ func (l *Ledger) Read(ctx context.Context, req *loomv1.ReadFeedRequest) (*loomv1
 		lastSeq = e.Seq
 	}
 
-	nextCursor := ""
+	// Preserve the cursor across an empty refresh so polling can continue from
+	// the same boundary; advance it only when events were returned.
+	nextCursor := EncodeCursor(after)
 	if len(events) > 0 {
 		nextCursor = EncodeCursor(lastSeq)
 	}
