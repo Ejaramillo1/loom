@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/teradata-labs/loom/pkg/shuttle"
+	"github.com/teradata-labs/loom/pkg/storage/postgres"
 )
 
 const hitlTestToken = "test-hitl-operator-token-at-least-32-bytes"
@@ -137,5 +139,39 @@ func TestHITLHTTPRespondRefusesParkedExpiredAndMalformed(t *testing.T) {
 				t.Fatalf("got %d want %d: %s", got.Code, tc.want, got.Body.String())
 			}
 		})
+	}
+}
+
+type tenantCheckedHITLStore struct{ shuttle.HumanRequestStore }
+
+func (s tenantCheckedHITLStore) Get(ctx context.Context, id string) (*shuttle.HumanRequest, error) {
+	if postgres.UserIDFromContext(ctx) != "user-123" {
+		return nil, fmt.Errorf("missing verified tenant identity")
+	}
+	return s.HumanRequestStore.Get(ctx, id)
+}
+
+func TestHITLHTTPRespondTenantJWTContext(t *testing.T) {
+	secret := []byte("secret-for-test-jwt-only")
+	auth := testHS256Authenticator(t, secret)
+	store := tenantCheckedHITLStore{newHITLTestStore(t, "approval", time.Now().Add(time.Minute))}
+	srv := &HTTPServer{hitlStore: store}
+	srv.SetHumanRequestAuthenticator(auth)
+	path := "/v1/human-requests/req-1:respond"
+	body := `{"status":"approved","response":"yes"}`
+	if got := hitlHTTPCall(srv, "POST", path, "", body); got.Code != http.StatusUnauthorized {
+		t.Fatalf("missing JWT: got %d", got.Code)
+	}
+	if got := hitlHTTPCall(srv, "POST", path, "not-a-jwt", body); got.Code != http.StatusUnauthorized {
+		t.Fatalf("invalid JWT: got %d", got.Code)
+	}
+	jwt := mintHS256(t, secret, validClaims())
+	got := hitlHTTPCall(srv, "POST", path, jwt, body)
+	if got.Code != http.StatusOK {
+		t.Fatalf("valid JWT: got %d: %s", got.Code, got.Body.String())
+	}
+	row, err := store.Get(postgres.ContextWithUserID(context.Background(), "user-123"), "req-1")
+	if err != nil || !strings.HasPrefix(row.RespondedBy, "user:user-123:") {
+		t.Fatalf("audit actor missing verified tenant subject: %+v (%v)", row, err)
 	}
 }
