@@ -113,12 +113,12 @@ func TestHITLHTTPRespondRejectsLostCAS(t *testing.T) {
 
 func TestHITLHTTPRespondRefusesParkedExpiredAndMalformed(t *testing.T) {
 	cases := []struct {
-		name string
-		kind string
+		name    string
+		kind    string
 		expires time.Time
-		path string
-		body string
-		want int
+		path    string
+		body    string
+		want    int
 	}{
 		{"parked", "parked", time.Now().Add(time.Minute), "/v1/human-requests/req-1:respond", `{"status":"approved"}`, http.StatusConflict},
 		{"expired", "approval", time.Now().Add(-time.Minute), "/v1/human-requests/req-1:respond", `{"status":"approved"}`, http.StatusConflict},
