@@ -16,9 +16,12 @@ package sqlite
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
 	"github.com/teradata-labs/loom/pkg/feed"
 )
 
@@ -146,4 +149,64 @@ func (s *FeedStore) MaxSeq(ctx context.Context, project string) (int64, error) {
 		return 0, nil
 	}
 	return maxSeq.Int64, nil
+}
+
+func (s *FeedStore) RegisterEvidence(ctx context.Context, principal string, ev feed.Evidence) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO feed_evidence (evidence_id, project, version, sha256, selector, author, recorded_at, content)
+		VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?)
+		ON CONFLICT (evidence_id, version) DO NOTHING`,
+		ev.EvidenceID, ev.Project, ev.Version, ev.SHA256, ev.Selector, principal, ev.Content,
+	)
+	if err != nil {
+		return fmt.Errorf("register evidence: %w", err)
+	}
+	return nil
+}
+
+func (s *FeedStore) ValidateEvidenceRefs(ctx context.Context, project string, refs []*loomv1.EvidenceRef) error {
+	for _, r := range refs {
+		var evProject, evSHA string
+		err := s.db.QueryRowContext(ctx,
+			`SELECT project, sha256 FROM feed_evidence WHERE evidence_id = ? AND version = ?`,
+			r.EvidenceId, r.Version,
+		).Scan(&evProject, &evSHA)
+		switch {
+		case err == sql.ErrNoRows:
+			return fmt.Errorf("evidence %s@%s is not registered", r.EvidenceId, r.Version)
+		case err != nil:
+			return fmt.Errorf("lookup evidence %s@%s: %w", r.EvidenceId, r.Version, err)
+		}
+		if evProject != project {
+			return fmt.Errorf("evidence %s@%s belongs to project %q, not %q", r.EvidenceId, r.Version, evProject, project)
+		}
+		if r.Sha256 != "" && r.Sha256 != evSHA {
+			return fmt.Errorf("evidence %s@%s sha256 mismatch", r.EvidenceId, r.Version)
+		}
+	}
+	return nil
+}
+
+func (s *FeedStore) RecordAudit(ctx context.Context, principal, project, operation, eventID, outcome, errorCode string) error {
+	auditID, err := newAuditID()
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO feed_audit (audit_id, operation, principal, project, event_id, outcome, error_code, recorded_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
+		auditID, operation, principal, project, eventID, outcome, errorCode,
+	)
+	if err != nil {
+		return fmt.Errorf("record audit: %w", err)
+	}
+	return nil
+}
+
+func newAuditID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate audit id: %w", err)
+	}
+	return "aud_" + hex.EncodeToString(b[:]), nil
 }

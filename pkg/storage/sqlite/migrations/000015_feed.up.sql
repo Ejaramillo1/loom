@@ -28,3 +28,31 @@ CREATE TABLE feed_idempotency (
     content_hash    TEXT NOT NULL,
     PRIMARY KEY (principal, project, idempotency_key)
 );
+
+-- feed_evidence: the project-scoped artifact registry. An event may only
+-- reference evidence from its own project; every evidence_ref is validated
+-- (existence + project + sha256) at append time.
+CREATE TABLE feed_evidence (
+    evidence_id TEXT NOT NULL,
+    project     TEXT NOT NULL,
+    version     TEXT NOT NULL DEFAULT '1',
+    sha256      TEXT NOT NULL,
+    selector    TEXT NOT NULL DEFAULT '',
+    author      TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    content     TEXT NOT NULL,
+    PRIMARY KEY (evidence_id, version)
+);
+
+-- feed_audit: the append-only operation log for the feed — who did what,
+-- when, and with what outcome. Never pruned.
+CREATE TABLE feed_audit (
+    audit_id    TEXT NOT NULL PRIMARY KEY,
+    operation   TEXT NOT NULL,
+    principal   TEXT NOT NULL,
+    project     TEXT NOT NULL,
+    event_id    TEXT NOT NULL DEFAULT '',
+    outcome     TEXT NOT NULL,
+    error_code  TEXT NOT NULL DEFAULT '',
+    recorded_at TEXT NOT NULL
+);

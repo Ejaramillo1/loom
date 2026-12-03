@@ -128,3 +128,55 @@ func TestFeedContentHash_PayloadKeyOrderInsensitive(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, ha, hb)
 }
+
+func TestFeedLedger_EvidenceACLAndAudit(t *testing.T) {
+	db := migratedDB(t)
+	ledger := feed.NewLedger(NewFeedStore(db))
+	ctx := context.Background()
+	const principal = "hilo"
+
+	require.NoError(t, ledger.RegisterEvidence(ctx, principal, feed.Evidence{
+		EvidenceID: "evd-1", Project: "proj-a", Version: "1",
+		SHA256: "abc123", Selector: "root", Content: `{"kind":"fixture"}`,
+	}))
+
+	// Append referencing the registered evidence -> ok.
+	ev := newFeedEvent("proj-a", "post")
+	ev.EvidenceRefs = []*loomv1.EvidenceRef{{EvidenceId: "evd-1", Version: "1", Sha256: "abc123"}}
+	resp, err := ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{Event: ev, IdempotencyKey: "k1"})
+	require.NoError(t, err)
+	require.Equal(t, "1", resp.Receipt.ProjectSeq)
+
+	// Unregistered evidence -> validation error.
+	ev2 := newFeedEvent("proj-a", "post")
+	ev2.EvidenceRefs = []*loomv1.EvidenceRef{{EvidenceId: "missing", Version: "1"}}
+	_, err = ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{Event: ev2, IdempotencyKey: "k2"})
+	require.ErrorIs(t, err, feed.ErrValidation)
+
+	// Cross-project evidence -> ACL violation (validation error).
+	ev3 := newFeedEvent("proj-b", "post")
+	ev3.EvidenceRefs = []*loomv1.EvidenceRef{{EvidenceId: "evd-1", Version: "1"}}
+	_, err = ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{Event: ev3, IdempotencyKey: "k3"})
+	require.ErrorIs(t, err, feed.ErrValidation)
+
+	// sha256 mismatch -> validation error.
+	ev4 := newFeedEvent("proj-a", "post")
+	ev4.EvidenceRefs = []*loomv1.EvidenceRef{{EvidenceId: "evd-1", Version: "1", Sha256: "wrong"}}
+	_, err = ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{Event: ev4, IdempotencyKey: "k4"})
+	require.ErrorIs(t, err, feed.ErrValidation)
+
+	// Audit: register_evidence (ok) + append k1 (ok) = 2 ok entries.
+	var okCount int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM feed_audit WHERE outcome = 'ok'`).Scan(&okCount))
+	require.Equal(t, 2, okCount)
+
+	// A same-key, different-content retry is a conflict and is audited.
+	changed := newFeedEvent("proj-a", "post")
+	changed.Payload, _ = structpb.NewStruct(map[string]any{"note": "changed"})
+	_, err = ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{Event: changed, IdempotencyKey: "k1"})
+	require.ErrorIs(t, err, feed.ErrConflict)
+
+	var conflictCount int
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM feed_audit WHERE outcome = 'conflict'`).Scan(&conflictCount))
+	require.Equal(t, 1, conflictCount)
+}

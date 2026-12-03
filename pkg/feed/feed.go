@@ -65,6 +65,19 @@ type Receipt struct {
 	Deduplicated bool
 }
 
+// Evidence is one registered artifact (project-scoped). The author is
+// server-derived; Content is a JSON payload.
+type Evidence struct {
+	EvidenceID string
+	Project    string
+	Version    string
+	SHA256     string
+	Selector   string
+	Author     string
+	RecordedAt string
+	Content    string
+}
+
 // Store is the persistence boundary for the feed ledger. A storage backend
 // implements it once its feed migration has run.
 type Store interface {
@@ -80,6 +93,18 @@ type Store interface {
 
 	// MaxSeq returns the highest committed sequence for a project (0 if none).
 	MaxSeq(ctx context.Context, project string) (int64, error)
+
+	// RegisterEvidence durably records an artifact in the project-scoped
+	// registry. Re-registering the same (evidence_id, version) is a no-op.
+	RegisterEvidence(ctx context.Context, principal string, ev Evidence) error
+
+	// ValidateEvidenceRefs checks that every referenced artifact is registered
+	// in the same project and that its sha256 matches.
+	ValidateEvidenceRefs(ctx context.Context, project string, refs []*loomv1.EvidenceRef) error
+
+	// RecordAudit appends one operation-log entry (best-effort; never fails
+	// the operation it describes).
+	RecordAudit(ctx context.Context, principal, project, operation, eventID, outcome, errorCode string) error
 }
 
 // Ledger is the feed business logic over a Store.
@@ -90,6 +115,20 @@ type Ledger struct {
 // NewLedger builds a Ledger over the given store.
 func NewLedger(store Store) *Ledger {
 	return &Ledger{store: store}
+}
+
+// RegisterEvidence records an artifact in the project-scoped registry. The
+// author is server-derived from principal, never taken from the caller.
+func (l *Ledger) RegisterEvidence(ctx context.Context, principal string, ev Evidence) error {
+	if ev.EvidenceID == "" || ev.Project == "" || ev.Version == "" || ev.SHA256 == "" {
+		return fmt.Errorf("%w: evidence_id, project, version and sha256 are required", ErrValidation)
+	}
+	ev.Author = principal
+	if err := l.store.RegisterEvidence(ctx, principal, ev); err != nil {
+		return err
+	}
+	_ = l.store.RecordAudit(ctx, principal, ev.Project, "register_evidence", ev.EvidenceID, "ok", "")
+	return nil
 }
 
 // ContentHash returns the canonical sha256 of an event's client-supplied
@@ -197,6 +236,11 @@ func (l *Ledger) Append(ctx context.Context, principal string, req *loomv1.Appen
 	if err != nil {
 		return nil, err
 	}
+	if len(ev.EvidenceRefs) > 0 {
+		if err := l.store.ValidateEvidenceRefs(ctx, ev.ProjectId, ev.EvidenceRefs); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+		}
+	}
 	eventID, err := NewEventID()
 	if err != nil {
 		return nil, err
@@ -209,8 +253,14 @@ func (l *Ledger) Append(ctx context.Context, principal string, req *loomv1.Appen
 
 	receipt, err := l.store.Append(ctx, principal, ev.ProjectId, eventID, hash, req.IdempotencyKey, envelope)
 	if err != nil {
+		outcome, code := "error", err.Error()
+		if errors.Is(err, ErrConflict) {
+			outcome = "conflict"
+		}
+		_ = l.store.RecordAudit(ctx, principal, ev.ProjectId, "append", "", outcome, code)
 		return nil, err
 	}
+	_ = l.store.RecordAudit(ctx, principal, ev.ProjectId, "append", receipt.EventID, "ok", "")
 	return &loomv1.AppendFeedResponse{
 		Ok:                   true,
 		Deduplicated:         receipt.Deduplicated,
