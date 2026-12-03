@@ -1,0 +1,296 @@
+// Copyright 2026 Teradata
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package feed defines the durable, append-only project event log that powers
+// the human-agent collaboration feed. It is a leaf package (only the generated
+// proto and the standard library), mirroring pkg/eventlog and pkg/task, so
+// storage backends can implement Store without pulling in heavier packages.
+package feed
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+
+	"google.golang.org/protobuf/encoding/protojson"
+
+	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
+)
+
+// ErrConflict is returned when a same-key append carries different content.
+var ErrConflict = errors.New("feed append conflict: same idempotency key, different content")
+
+// ErrInvalidCursor is returned when a read cursor is not a valid sequence.
+var ErrInvalidCursor = errors.New("feed cursor invalid")
+
+// ErrValidation marks a caller-supplied argument error (as opposed to a
+// storage failure or a same-key conflict).
+var ErrValidation = errors.New("feed validation error")
+
+// Event is one committed feed event in storage shape.
+type Event struct {
+	Project        string
+	Seq            int64
+	EventID        string
+	ContentHash    string
+	Author         string
+	PrincipalKind  string
+	DelegationID   string
+	RecordedAt     string
+	Envelope       []byte // protojson of the full committed event
+}
+
+// Receipt is the commit acknowledgment for one append.
+type Receipt struct {
+	EventID      string
+	Seq          int64
+	ContentHash  string
+	Deduplicated bool
+}
+
+// Store is the persistence boundary for the feed ledger. A storage backend
+// implements it once its feed migration has run.
+type Store interface {
+	// Append atomically commits an event: it resolves idempotency and assigns
+	// the next per-project sequence in a single transaction. A same-key,
+	// same-hash retry returns the existing receipt with Deduplicated=true; a
+	// same-key, different-hash append returns ErrConflict.
+	Append(ctx context.Context, principal, project, eventID, contentHash, idempotencyKey string, envelope []byte) (*Receipt, error)
+
+	// ReadPage returns committed events for a project with seq > after,
+	// ordered by seq ascending, up to limit rows (limit <= 0 means no bound).
+	ReadPage(ctx context.Context, project string, after int64, limit int32) ([]Event, error)
+
+	// MaxSeq returns the highest committed sequence for a project (0 if none).
+	MaxSeq(ctx context.Context, project string) (int64, error)
+}
+
+// Ledger is the feed business logic over a Store.
+type Ledger struct {
+	store Store
+}
+
+// NewLedger builds a Ledger over the given store.
+func NewLedger(store Store) *Ledger {
+	return &Ledger{store: store}
+}
+
+// ContentHash returns the canonical sha256 of an event's client-supplied
+// fields. Server-assigned fields are excluded, and the JSON is key-sorted, so
+// a retry hashes identically regardless of field or payload-key ordering.
+func ContentHash(event *loomv1.FeedEvent) (string, error) {
+	refs := make([]map[string]string, 0, len(event.EvidenceRefs))
+	for _, r := range event.EvidenceRefs {
+		refs = append(refs, map[string]string{
+			"evidence_id": r.EvidenceId,
+			"version":     r.Version,
+			"sha256":      r.Sha256,
+			"selector":    r.Selector,
+		})
+	}
+	sort.Slice(refs, func(i, j int) bool {
+		ai, _ := json.Marshal(refs[i])
+		aj, _ := json.Marshal(refs[j])
+		return string(ai) < string(aj)
+	})
+
+	related := append([]string(nil), event.RelatedEventIds...)
+	sort.Strings(related)
+
+	canonical := map[string]any{
+		"schema_version":       event.SchemaVersion,
+		"payload_version":      event.PayloadVersion,
+		"project_id":           event.ProjectId,
+		"event_type":           event.EventType,
+		"occurred_at":          event.OccurredAt,
+		"producer_instance_id": event.ProducerInstanceId,
+		"correlation_id":       event.CorrelationId,
+		"run_id":               event.RunId,
+		"parent_event_id":      event.ParentEventId,
+		"is_root":              event.IsRoot,
+		"related_event_ids":    related,
+		"action_id":            event.ActionId,
+		"target_revision":      event.TargetRevision,
+		"evidence_refs":        refs,
+		"supersedes_event_id":  event.SupersedesEventId,
+		"mode":                 event.Mode,
+	}
+	if event.Payload != nil {
+		canonical["payload"] = event.Payload.AsMap()
+	}
+	raw, err := json.Marshal(canonical)
+	if err != nil {
+		return "", fmt.Errorf("canonicalize event for content hash: %w", err)
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// NewEventID returns a server-assigned event id (evt_ + 32 hex chars).
+func NewEventID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate event id: %w", err)
+	}
+	return "evt_" + hex.EncodeToString(b[:]), nil
+}
+
+// DecodeCursor parses an opaque cursor back into a sequence. "" means start.
+// The cursor is the decimal string of the last-seen sequence.
+func DecodeCursor(cursor string) (int64, error) {
+	if cursor == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(cursor, 10, 64)
+	if err != nil || n < 0 {
+		return 0, ErrInvalidCursor
+	}
+	return n, nil
+}
+
+// EncodeCursor renders a last-seen sequence as an opaque cursor.
+func EncodeCursor(seq int64) string {
+	if seq <= 0 {
+		return ""
+	}
+	return strconv.FormatInt(seq, 10)
+}
+
+// Append validates and commits one event. The author is server-derived from
+// principal and never read from the event body.
+func (l *Ledger) Append(ctx context.Context, principal string, req *loomv1.AppendFeedRequest) (*loomv1.AppendFeedResponse, error) {
+	if req == nil || req.Event == nil {
+		return nil, fmt.Errorf("%w: event is required", ErrValidation)
+	}
+	ev := req.Event
+	if ev.ProjectId == "" {
+		return nil, fmt.Errorf("%w: event.project_id is required", ErrValidation)
+	}
+	if ev.EventType == "" {
+		return nil, fmt.Errorf("%w: event.event_type is required", ErrValidation)
+	}
+	if req.IdempotencyKey == "" {
+		return nil, fmt.Errorf("%w: idempotency_key is required", ErrValidation)
+	}
+	if ev.AuthorPrincipalId != "" || ev.PrincipalKind != "" || ev.DelegationId != "" {
+		return nil, fmt.Errorf("%w: author fields are server-assigned and must be empty", ErrValidation)
+	}
+
+	hash, err := ContentHash(ev)
+	if err != nil {
+		return nil, err
+	}
+	eventID, err := NewEventID()
+	if err != nil {
+		return nil, err
+	}
+	ev.EventId = eventID
+	envelope, err := protojson.Marshal(ev)
+	if err != nil {
+		return nil, fmt.Errorf("marshal event envelope: %w", err)
+	}
+
+	receipt, err := l.store.Append(ctx, principal, ev.ProjectId, eventID, hash, req.IdempotencyKey, envelope)
+	if err != nil {
+		return nil, err
+	}
+	return &loomv1.AppendFeedResponse{
+		Ok:                   true,
+		Deduplicated:         receipt.Deduplicated,
+		EffectivePrincipalId: principal,
+		Receipt: &loomv1.FeedReceipt{
+			EventId:         receipt.EventID,
+			ProjectSeq:      strconv.FormatInt(receipt.Seq, 10),
+			ContentHash:     receipt.ContentHash,
+			RecordingStatus: "persisted",
+		},
+	}, nil
+}
+
+// Read returns one page of a project's committed events in sequence order.
+func (l *Ledger) Read(ctx context.Context, req *loomv1.ReadFeedRequest) (*loomv1.ReadFeedResponse, error) {
+	if req == nil || req.Project == "" {
+		return nil, fmt.Errorf("%w: project is required", ErrValidation)
+	}
+	after, err := DecodeCursor(req.Cursor)
+	if err != nil {
+		return nil, err
+	}
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 100 {
+		limit = 100
+	}
+
+	events, err := l.store.ReadPage(ctx, req.Project, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	watermark, err := l.store.MaxSeq(ctx, req.Project)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]*loomv1.FeedEvent, 0, len(events))
+	lastSeq := after
+	for _, e := range events {
+		var ev loomv1.FeedEvent
+		if err := protojson.Unmarshal(e.Envelope, &ev); err != nil {
+			return nil, fmt.Errorf("decode committed event %s: %w", e.EventID, err)
+		}
+		ev.ProjectSeq = strconv.FormatInt(e.Seq, 10)
+		ev.RecordedAt = e.RecordedAt
+		ev.ContentHash = e.ContentHash
+		ev.AuthorPrincipalId = e.Author
+		ev.PrincipalKind = e.PrincipalKind
+		ev.DelegationId = e.DelegationID
+		out = append(out, &ev)
+		lastSeq = e.Seq
+	}
+
+	nextCursor := ""
+	if len(events) > 0 {
+		nextCursor = EncodeCursor(lastSeq)
+	}
+	hasMore := int32(len(events)) == limit && lastSeq < watermark
+
+	var firstSeq, lastSeqStr string
+	if len(out) > 0 {
+		firstSeq = out[0].ProjectSeq
+		lastSeqStr = out[len(out)-1].ProjectSeq
+	}
+
+	return &loomv1.ReadFeedResponse{
+		Ok:                    true,
+		ProjectId:             req.Project,
+		Events:                out,
+		NextCursor:            nextCursor,
+		HasMore:               hasMore,
+		SnapshotHighWatermark: strconv.FormatInt(watermark, 10),
+		Coverage: &loomv1.FeedCoverage{
+			Contiguous: true,
+			FirstSeq:   firstSeq,
+			LastSeq:    lastSeqStr,
+			EventCount: int64(len(out)),
+		},
+	}, nil
+}

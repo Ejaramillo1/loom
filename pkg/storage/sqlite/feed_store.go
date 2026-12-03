@@ -1,0 +1,149 @@
+// Copyright 2026 Teradata
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+
+	"github.com/teradata-labs/loom/pkg/feed"
+)
+
+// FeedStore implements feed.Store using SQLite. Idempotency is scoped to
+// (principal, project, idempotency_key); the per-project sequence is assigned
+// atomically inside the same transaction as the event insert.
+type FeedStore struct {
+	db *sql.DB
+}
+
+// NewFeedStore creates a new SQLite-backed feed ledger store.
+func NewFeedStore(db *sql.DB) *FeedStore {
+	return &FeedStore{db: db}
+}
+
+// Compile-time interface check.
+var _ feed.Store = (*FeedStore)(nil)
+
+func (s *FeedStore) Append(ctx context.Context, principal, project, eventID, contentHash, idempotencyKey string, envelope []byte) (*feed.Receipt, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin feed append transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Resolve idempotency before assigning a sequence.
+	var existingEventID, existingHash string
+	err = tx.QueryRowContext(ctx,
+		`SELECT event_id, content_hash FROM feed_idempotency
+		 WHERE principal = ? AND project = ? AND idempotency_key = ?`,
+		principal, project, idempotencyKey,
+	).Scan(&existingEventID, &existingHash)
+	switch {
+	case err == nil:
+		if existingHash != contentHash {
+			return nil, feed.ErrConflict
+		}
+		// Same key, same content: return the original receipt.
+		r, err := s.receiptByEventID(ctx, tx, existingEventID)
+		if err != nil {
+			return nil, err
+		}
+		r.Deduplicated = true
+		return r, nil
+	case err != sql.ErrNoRows:
+		return nil, fmt.Errorf("resolve feed idempotency: %w", err)
+	}
+
+	// Assign the next per-project sequence.
+	var maxSeq sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT MAX(seq) FROM feed_events WHERE project = ?`, project).Scan(&maxSeq); err != nil {
+		return nil, fmt.Errorf("read feed max seq: %w", err)
+	}
+	seq := int64(1)
+	if maxSeq.Valid {
+		seq = maxSeq.Int64 + 1
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO feed_events (project, seq, event_id, content_hash, author, principal_kind, delegation_id, recorded_at, envelope)
+		 VALUES (?, ?, ?, ?, ?, '', '', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?)`,
+		project, seq, eventID, contentHash, principal, string(envelope),
+	); err != nil {
+		return nil, fmt.Errorf("insert feed event: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO feed_idempotency (principal, project, idempotency_key, event_id, content_hash)
+		 VALUES (?, ?, ?, ?, ?)`,
+		principal, project, idempotencyKey, eventID, contentHash,
+	); err != nil {
+		return nil, fmt.Errorf("insert feed idempotency mapping: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit feed append: %w", err)
+	}
+	return &feed.Receipt{EventID: eventID, Seq: seq, ContentHash: contentHash}, nil
+}
+
+func (s *FeedStore) receiptByEventID(ctx context.Context, tx *sql.Tx, eventID string) (*feed.Receipt, error) {
+	var seq int64
+	var hash string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT seq, content_hash FROM feed_events WHERE event_id = ?`, eventID,
+	).Scan(&seq, &hash); err != nil {
+		return nil, fmt.Errorf("read existing feed event %s: %w", eventID, err)
+	}
+	return &feed.Receipt{EventID: eventID, Seq: seq, ContentHash: hash}, nil
+}
+
+func (s *FeedStore) ReadPage(ctx context.Context, project string, after int64, limit int32) ([]feed.Event, error) {
+	q := `SELECT project, seq, event_id, content_hash, author, principal_kind, delegation_id, recorded_at, envelope
+	      FROM feed_events WHERE project = ? AND seq > ? ORDER BY seq ASC`
+	args := []any{project, after}
+	if limit > 0 {
+		q += " LIMIT ?"
+		args = append(args, limit)
+	}
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("read feed page: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []feed.Event
+	for rows.Next() {
+		var e feed.Event
+		if err := rows.Scan(&e.Project, &e.Seq, &e.EventID, &e.ContentHash, &e.Author, &e.PrincipalKind, &e.DelegationID, &e.RecordedAt, &e.Envelope); err != nil {
+			return nil, fmt.Errorf("scan feed event: %w", err)
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read feed page: %w", err)
+	}
+	return out, nil
+}
+
+func (s *FeedStore) MaxSeq(ctx context.Context, project string) (int64, error) {
+	var maxSeq sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(seq) FROM feed_events WHERE project = ?`, project).Scan(&maxSeq); err != nil {
+		return 0, fmt.Errorf("read feed max seq: %w", err)
+	}
+	if !maxSeq.Valid {
+		return 0, nil
+	}
+	return maxSeq.Int64, nil
+}

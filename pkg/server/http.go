@@ -115,6 +115,14 @@ func (h *HTTPServer) Start(ctx context.Context) error {
 		return fmt.Errorf("failed to register gateway: %w", err)
 	}
 
+	// FeedService carries google.api.http annotations and is served over
+	// gRPC; register it on the HTTP gateway too so HTTP-only clients (the
+	// IDE) can reach it. Its gRPC server is registered in cmd_serve.go.
+	if err := loomv1.RegisterFeedServiceHandlerFromEndpoint(ctx, mux, h.grpcAddr, opts); err != nil {
+		return fmt.Errorf("failed to register feed gateway: %w", err)
+	}
+
+
 	// Create root mux with custom handlers
 	rootMux := http.NewServeMux()
 

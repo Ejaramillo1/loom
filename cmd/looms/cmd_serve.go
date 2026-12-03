@@ -39,6 +39,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/embedding"
 	"github.com/teradata-labs/loom/pkg/evals"
 	"github.com/teradata-labs/loom/pkg/eventlog"
+	"github.com/teradata-labs/loom/pkg/feed"
 	"github.com/teradata-labs/loom/pkg/fabric"
 	fabricfactory "github.com/teradata-labs/loom/pkg/fabric/factory"
 	"github.com/teradata-labs/loom/pkg/llm"
@@ -1719,6 +1720,14 @@ func runServe(cmd *cobra.Command, args []string) {
 		decisionShadowStore = dsp.DecisionShadowStore()
 	}
 
+	// Extract feed store if available (optional interface).
+	var feedLedger *feed.Ledger
+	if fp, ok := storageBackend.(backend.FeedProvider); ok {
+		if fs := fp.FeedStore(); fs != nil {
+			feedLedger = feed.NewLedger(fs)
+		}
+	}
+
 	// Extract task store if available (optional interface)
 	var taskManager *task.Manager
 	var taskDecomposer *task.Decomposer
@@ -2826,6 +2835,13 @@ func runServe(cmd *cobra.Command, args []string) {
 		taskService = server.NewTaskServiceImpl(taskManager, nil, logger)
 		loomv1.RegisterTaskServiceServer(grpcServer, taskService)
 		logger.Info("Task service registered")
+	}
+
+	// Register FeedService for the durable project event log.
+	if feedLedger != nil {
+		feedService := server.NewFeedServiceImpl(feedLedger, logger)
+		loomv1.RegisterFeedServiceServer(grpcServer, feedService)
+		logger.Info("Feed service registered")
 	}
 
 	// Register GraphMemoryService for graph-backed episodic memory management.
