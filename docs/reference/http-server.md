@@ -39,7 +39,7 @@ looms serve --http-port 0
 
 ### API Endpoints
 
-LoomService gRPC endpoints are available via HTTP/REST through the grpc-gateway. Only LoomService is registered with the HTTP gateway (other gRPC services like ToolRegistryService are gRPC-only). Example endpoints:
+The HTTP gateway registers LoomService, TaskService and SkillsImportService. ToolRegistryService remains gRPC-only. Example LoomService endpoints:
 
 - `POST /v1/weave` - Execute agent query
 - `POST /v1/sessions` - Create session
@@ -48,7 +48,9 @@ LoomService gRPC endpoints are available via HTTP/REST through the grpc-gateway.
 - `DELETE /v1/sessions/{session_id}` - Delete session
 - `POST /v1/weave:stream` - Stream agent execution (SSE)
 
-This is a subset; LoomService exposes 38 HTTP path patterns via gRPC-gateway. See `/swagger-ui` for the full LoomService API. (The generated OpenAPI spec is built from all annotated protos, so `/swagger-ui` also lists endpoints for services such as TaskService and SkillsImportService that are *not* HTTP-registered and are reachable over gRPC only.)
+TaskService exposes board and task operations, including mutations, through the same gateway. The gateway forwards the HTTP Authorization bearer header as gRPC metadata. Required JWT authentication rejects missing or invalid credentials. With authentication disabled or optional, the HTTP route adds no independent operator check for task writes. Require authentication before exposing task mutations to untrusted clients. The named-operator opt-in described below applies specifically to Skills import.
+
+Consult the service proto for annotated routes and the server configuration for service availability. A generated OpenAPI entry alone does not establish that a service is running.
 
 #### List sessions (`GET /v1/sessions`)
 
