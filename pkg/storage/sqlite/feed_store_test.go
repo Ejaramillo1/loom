@@ -16,9 +16,16 @@ package sqlite
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"fmt"
+	"github.com/teradata-labs/loom/internal/sqlitedriver"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -45,12 +52,25 @@ func newFeedEvent(project, eventType string) *loomv1.FeedEvent {
 	}
 }
 
-// 64-char hex digests for evidence fixtures; RegisterEvidence validates digest
-// length and hex encoding.
-const (
-	testSHA256A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	testSHA256B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-)
+func digest(content string) string {
+	sum := sha256.Sum256([]byte(content))
+	return hex.EncodeToString(sum[:])
+}
+
+var testSHA256A = digest(`{"kind":"fixture"}`)
+var testSHA256B = digest(`{"kind":"different"}`)
+
+// productionFeedDB uses the same per-connection options as the backend.
+func productionFeedDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite3", sqlitedriver.DSN(filepath.Join(t.TempDir(), "feed.db"), sqlitedriver.Options{BusyTimeoutMS: 5000, WAL: true, ForeignKeys: true}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	mig, err := NewMigrator(db, observability.NewNoOpTracer())
+	require.NoError(t, err)
+	require.NoError(t, mig.MigrateUp(context.Background()))
+	return db
+}
 
 // grant gives a principal read+append on a project (self-grant, creating the
 // project on first use), for test setup.
@@ -108,7 +128,9 @@ func TestFeedLedger_AppendDedupConflictRead(t *testing.T) {
 	require.Equal(t, "2", read.SnapshotHighWatermark)
 
 	// Cursor paging: from "1" -> only the second event.
-	read2, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "my-ai-journey", Cursor: "1:2", Limit: 50})
+	pageOne, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "my-ai-journey", Limit: 1})
+	require.NoError(t, err)
+	read2, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "my-ai-journey", Cursor: pageOne.NextCursor, Limit: 50})
 	require.NoError(t, err)
 	require.Len(t, read2.Events, 1)
 	require.Equal(t, "2", read2.Events[0].ProjectSeq)
@@ -163,7 +185,7 @@ func TestFeedLedger_EvidenceACLAndAudit(t *testing.T) {
 
 	// Append referencing the registered evidence -> ok.
 	ev := newFeedEvent("proj-a", "post")
-	ev.EvidenceRefs = []*loomv1.EvidenceRef{{EvidenceId: "evd-1", Version: "1", Sha256: testSHA256A}}
+	ev.EvidenceRefs = []*loomv1.EvidenceRef{{EvidenceId: "evd-1", Version: "1", Sha256: testSHA256A, Selector: "root"}}
 	resp, err := ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{Event: ev, IdempotencyKey: "k1"})
 	require.NoError(t, err)
 	require.Equal(t, "1", resp.Receipt.ProjectSeq)
@@ -213,12 +235,12 @@ func TestFeedLedger_RegisterEvidenceRequiresAppendRight(t *testing.T) {
 
 	// ari (read-only) cannot register evidence.
 	require.ErrorIs(t, ledger.RegisterEvidence(ctx, "ari", feed.Evidence{
-		EvidenceID: "evd-x", Project: "proj", Version: "1", SHA256: testSHA256A, Content: "{}",
+		EvidenceID: "evd-x", Project: "proj", Version: "1", SHA256: digest("{}"), Content: "{}",
 	}), feed.ErrForbidden)
 
 	// mallory (unrelated) cannot register evidence either.
 	require.ErrorIs(t, ledger.RegisterEvidence(ctx, "mallory", feed.Evidence{
-		EvidenceID: "evd-y", Project: "proj", Version: "1", SHA256: testSHA256A, Content: "{}",
+		EvidenceID: "evd-y", Project: "proj", Version: "1", SHA256: digest("{}"), Content: "{}",
 	}), feed.ErrForbidden)
 
 	// The registry is unchanged: neither denial wrote a row.
@@ -233,7 +255,7 @@ func TestFeedLedger_RegisterEvidenceRequiresAppendRight(t *testing.T) {
 
 	// The owner still can.
 	require.NoError(t, ledger.RegisterEvidence(ctx, "hilo", feed.Evidence{
-		EvidenceID: "evd-z", Project: "proj", Version: "1", SHA256: testSHA256A, Content: "{}",
+		EvidenceID: "evd-z", Project: "proj", Version: "1", SHA256: digest("{}"), Content: "{}",
 	}))
 }
 
@@ -243,7 +265,7 @@ func TestFeedLedger_RegisterEvidenceConflictAndDigestValidation(t *testing.T) {
 	ctx := context.Background()
 	grant(t, ledger, ctx, "hilo", "proj")
 
-	ev := feed.Evidence{EvidenceID: "evd-1", Project: "proj", Version: "1", SHA256: testSHA256A, Content: `{"a":1}`}
+	ev := feed.Evidence{EvidenceID: "evd-1", Project: "proj", Version: "1", SHA256: digest(`{"a":1}`), Content: `{"a":1}`}
 
 	// First registration succeeds.
 	require.NoError(t, ledger.RegisterEvidence(ctx, "hilo", ev))
@@ -254,12 +276,13 @@ func TestFeedLedger_RegisterEvidenceConflictAndDigestValidation(t *testing.T) {
 	// Same (evidence_id, version) with different content is a conflict.
 	changedContent := ev
 	changedContent.Content = `{"a":2}`
+	changedContent.SHA256 = digest(changedContent.Content)
 	require.ErrorIs(t, ledger.RegisterEvidence(ctx, "hilo", changedContent), feed.ErrConflict)
 
 	// Same (evidence_id, version) with a different digest is a conflict.
 	changedDigest := ev
 	changedDigest.SHA256 = testSHA256B
-	require.ErrorIs(t, ledger.RegisterEvidence(ctx, "hilo", changedDigest), feed.ErrConflict)
+	require.ErrorIs(t, ledger.RegisterEvidence(ctx, "hilo", changedDigest), feed.ErrValidation)
 
 	// A malformed digest (wrong length) is rejected up front.
 	badLen := ev
@@ -275,7 +298,7 @@ func TestFeedLedger_RegisterEvidenceConflictAndDigestValidation(t *testing.T) {
 }
 
 func TestFeedLedger_AppendConcurrentDistinctKeys(t *testing.T) {
-	db := migratedDB(t)
+	db := productionFeedDB(t)
 	db.SetMaxOpenConns(16)
 	ledger := feed.NewLedger(NewFeedStore(db))
 	ctx := context.Background()
@@ -307,7 +330,7 @@ func TestFeedLedger_AppendConcurrentDistinctKeys(t *testing.T) {
 }
 
 func TestFeedLedger_AppendConcurrentIdenticalRetries(t *testing.T) {
-	db := migratedDB(t)
+	db := productionFeedDB(t)
 	db.SetMaxOpenConns(16)
 	ledger := feed.NewLedger(NewFeedStore(db))
 	ctx := context.Background()
@@ -364,21 +387,22 @@ func TestFeedLedger_ReplayStableAcrossSnapshotBoundary(t *testing.T) {
 	p1, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Limit: 3})
 	require.NoError(t, err)
 	require.Len(t, p1.Events, 3)
-	require.Equal(t, "3:5", p1.NextCursor)
+	require.NotEmpty(t, p1.NextCursor)
+	require.Equal(t, "5", p1.SnapshotHighWatermark)
 	require.True(t, p1.HasMore)
 
 	// Page 2: cursor 3 -> seq 4,5; no more within the snapshot.
-	p2, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "3:5", Limit: 3})
+	p2, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: p1.NextCursor, Limit: 3})
 	require.NoError(t, err)
 	require.Len(t, p2.Events, 2)
-	require.Equal(t, "5:5", p2.NextCursor)
+	require.NotEmpty(t, p2.NextCursor)
 	require.False(t, p2.HasMore)
 
 	// Empty refresh: cursor 5 -> no events, but the cursor is PRESERVED.
-	empty, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "5:5", Limit: 3})
+	empty, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: p2.NextCursor, Limit: 3})
 	require.NoError(t, err)
 	require.Len(t, empty.Events, 0)
-	require.Equal(t, "5:5", empty.NextCursor)
+	require.Equal(t, p2.NextCursor, empty.NextCursor)
 
 	// Event 6 arrives after the replay through 5.
 	_, err = ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{
@@ -387,11 +411,11 @@ func TestFeedLedger_ReplayStableAcrossSnapshotBoundary(t *testing.T) {
 	require.NoError(t, err)
 
 	// Next refresh: cursor 5 -> seq 6 appears exactly once.
-	p3, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "5:5", Limit: 3})
+	p3, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: p2.NextCursor, Limit: 3})
 	require.NoError(t, err)
 	require.Len(t, p3.Events, 1)
 	require.Equal(t, "6", p3.Events[0].ProjectSeq)
-	require.Equal(t, "6:6", p3.NextCursor)
+	require.Equal(t, "6", p3.SnapshotHighWatermark)
 }
 
 func TestFeedLedger_ReplayBoundaryCarriedAcrossPages(t *testing.T) {
@@ -413,7 +437,8 @@ func TestFeedLedger_ReplayBoundaryCarriedAcrossPages(t *testing.T) {
 	p1, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Limit: 3})
 	require.NoError(t, err)
 	require.Len(t, p1.Events, 3)
-	require.Equal(t, "3:5", p1.NextCursor)
+	require.NotEmpty(t, p1.NextCursor)
+	require.Equal(t, "5", p1.SnapshotHighWatermark)
 
 	// Event 6 commits BETWEEN page 1 and page 2.
 	_, err = ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{
@@ -422,20 +447,20 @@ func TestFeedLedger_ReplayBoundaryCarriedAcrossPages(t *testing.T) {
 	require.NoError(t, err)
 
 	// Page 2 carries the SAME snapshot (5), so it returns 4,5 — not 6.
-	p2, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "3:5", Limit: 3})
+	p2, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: p1.NextCursor, Limit: 3})
 	require.NoError(t, err)
 	require.Len(t, p2.Events, 2)
 	require.Equal(t, "4", p2.Events[0].ProjectSeq)
 	require.Equal(t, "5", p2.Events[1].ProjectSeq)
-	require.Equal(t, "5:5", p2.NextCursor)
+	require.NotEmpty(t, p2.NextCursor)
 
 	// Re-reading from the returned cursor advances to a fresh snapshot and
 	// surfaces event 6 exactly once — no duplicate of 4,5.
-	p3, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "5:5", Limit: 3})
+	p3, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: p2.NextCursor, Limit: 3})
 	require.NoError(t, err)
 	require.Len(t, p3.Events, 1)
 	require.Equal(t, "6", p3.Events[0].ProjectSeq)
-	require.Equal(t, "6:6", p3.NextCursor)
+	require.Equal(t, "6", p3.SnapshotHighWatermark)
 }
 
 func TestFeedLedger_Authorization(t *testing.T) {
@@ -506,12 +531,12 @@ type injectAppendStore struct {
 	inject func()
 }
 
-func (s *injectAppendStore) ReadPage(ctx context.Context, project string, after, through int64, limit int32) ([]feed.Event, error) {
+func (s *injectAppendStore) ReadPage(ctx context.Context, principal, project string, after, through int64, limit int32) ([]feed.Event, error) {
 	if s.inject != nil {
 		s.inject()
 		s.inject = nil
 	}
-	return s.Store.ReadPage(ctx, project, after, through, limit)
+	return s.Store.ReadPage(ctx, principal, project, after, through, limit)
 }
 
 func TestFeedLedger_InsertDuringReadExcludedFromPage(t *testing.T) {
@@ -545,50 +570,228 @@ func TestFeedLedger_InsertDuringReadExcludedFromPage(t *testing.T) {
 	for _, e := range p1.Events {
 		require.NotEqual(t, "6", e.ProjectSeq)
 	}
-	require.Equal(t, "3:5", p1.NextCursor)
+	require.NotEmpty(t, p1.NextCursor)
+	require.Equal(t, "5", p1.SnapshotHighWatermark)
 
 	// Page 2 (same snapshot) returns 4,5 only.
-	p2, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "3:5", Limit: 3})
+	p2, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: p1.NextCursor, Limit: 3})
 	require.NoError(t, err)
 	require.Len(t, p2.Events, 2)
 	require.Equal(t, "4", p2.Events[0].ProjectSeq)
 	require.Equal(t, "5", p2.Events[1].ProjectSeq)
 
 	// Next refresh surfaces 6 exactly once.
-	p3, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: "5:5", Limit: 3})
+	p3, err := ledger.Read(ctx, principal, &loomv1.ReadFeedRequest{Project: "proj", Cursor: p2.NextCursor, Limit: 3})
 	require.NoError(t, err)
 	require.Len(t, p3.Events, 1)
 	require.Equal(t, "6", p3.Events[0].ProjectSeq)
 }
 
 func TestFeedUpgrade_ACLMigrationAppliesOnExistingDB(t *testing.T) {
-	db := migratedDB(t) // fully migrated (000016)
-
+	db := productionFeedDB(t)
+	ctx := context.Background()
 	mig, err := NewMigrator(db, observability.NewNoOpTracer())
 	require.NoError(t, err)
-
-	// Simulate a DB created by the previous commit: roll back 000016 (the ACL).
-	require.NoError(t, mig.MigrateDown(context.Background(), 1))
-	v, err := mig.CurrentVersion(context.Background())
+	require.NoError(t, mig.MigrateDown(ctx, 2))
+	v, err := mig.CurrentVersion(ctx)
 	require.NoError(t, err)
 	require.Equal(t, 15, v)
-
-	// The ACL table is gone at the old version.
-	var n int
-	require.Error(t, db.QueryRow(`SELECT COUNT(*) FROM feed_project_acl`).Scan(&n))
-
-	// Upgrading applies 000016, bringing the ACL table back.
-	require.NoError(t, mig.MigrateUp(context.Background()))
-	v, err = mig.CurrentVersion(context.Background())
+	// Historical v15 data has no trustworthy ownership metadata.
+	_, err = db.ExecContext(ctx, `INSERT INTO feed_events(project,seq,event_id,content_hash,author,recorded_at,envelope) VALUES('legacy',1,'evt_old','hash','historical-writer','2026-12-03T00:00:00Z','{"schemaVersion":1,"payloadVersion":1,"projectId":"legacy","eventType":"post","eventId":"evt_old"}')`)
 	require.NoError(t, err)
-	require.Equal(t, 16, v)
-
-	// And the ACL works end-to-end after the upgrade.
+	require.NoError(t, mig.MigrateUp(ctx))
+	v, err = mig.CurrentVersion(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 17, v)
 	ledger := feed.NewLedger(NewFeedStore(db))
-	ctx := context.Background()
-	require.NoError(t, ledger.GrantAccess(ctx, "hilo", "proj", "hilo", true, true))
-	_, err = ledger.Append(ctx, "hilo", &loomv1.AppendFeedRequest{
-		Event: newFeedEvent("proj", "post"), IdempotencyKey: "k1",
-	})
+	require.ErrorIs(t, ledger.GrantAccess(ctx, "stranger", "legacy", "stranger", true, true), feed.ErrForbidden)
+	require.ErrorIs(t, ledger.GrantAccess(ctx, "historical-writer", "legacy", "historical-writer", true, true), feed.ErrForbidden)
+	// Trusted offline operator provisions the verified owner explicitly.
+	_, err = db.ExecContext(ctx, `INSERT INTO feed_project_acl(project,principal,can_read,can_append,can_manage) VALUES('legacy','owner',1,1,1)`)
 	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, "UPDATE feed_projects SET quarantined=0 WHERE project='legacy'")
+	require.NoError(t, err)
+	read, err := ledger.Read(ctx, "owner", &loomv1.ReadFeedRequest{Project: "legacy"})
+	require.NoError(t, err)
+	require.Len(t, read.Events, 1)
+	require.Equal(t, "evt_old", read.Events[0].EventId)
+	require.NoError(t, ledger.GrantAccess(ctx, "hilo", "new", "hilo", true, true))
+	_, err = ledger.Append(ctx, "hilo", &loomv1.AppendFeedRequest{Event: newFeedEvent("new", "post"), IdempotencyKey: "k1"})
+	require.NoError(t, err)
+}
+
+func TestFeedLedger_AtomicProjectClaim(t *testing.T) {
+	db := productionFeedDB(t)
+	db.SetMaxOpenConns(16)
+	ctx := context.Background()
+	ledger := feed.NewLedger(NewFeedStore(db))
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make([]error, 12)
+	for i := range results {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			p := fmt.Sprintf("owner-%d", i)
+			results[i] = ledger.GrantAccess(ctx, p, "race", p, true, true)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	winners := 0
+	for _, err := range results {
+		if err == nil {
+			winners++
+		} else {
+			require.ErrorIs(t, err, feed.ErrForbidden)
+		}
+	}
+	require.Equal(t, 1, winners)
+	var owners int
+	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM feed_project_acl WHERE project='race' AND can_manage=1").Scan(&owners))
+	require.Equal(t, 1, owners)
+}
+
+func TestFeedStore_RevokedWriterDeniedAtCommitBoundary(t *testing.T) {
+	db := productionFeedDB(t)
+	ctx := context.Background()
+	store := NewFeedStore(db)
+	ledger := feed.NewLedger(store)
+	grant(t, ledger, ctx, "owner", "proj")
+	require.NoError(t, ledger.GrantAccess(ctx, "owner", "proj", "writer", true, true))
+	// Hold the database write reservation using a separate transaction. A
+	// concurrent append must wait, then observe revocation in its own tx.
+	tx, err := store.beginWrite(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	_, err = tx.Exec("UPDATE feed_project_acl SET can_append=0 WHERE project='proj' AND principal='writer'")
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() {
+		_, err := ledger.Append(ctx, "writer", &loomv1.AppendFeedRequest{Event: newFeedEvent("proj", "post"), IdempotencyKey: "revoked"})
+		done <- err
+	}()
+	time.Sleep(40 * time.Millisecond)
+	require.NoError(t, tx.Commit())
+	require.ErrorIs(t, <-done, feed.ErrForbidden)
+	n, err := store.MaxSeq(ctx, "proj")
+	require.NoError(t, err)
+	require.Zero(t, n)
+	// Direct storage entry point must enforce registration authorization too.
+	ev := feed.Evidence{EvidenceID: "e", Project: "proj", Version: "1", SHA256: digest("{}"), Content: "{}"}
+	require.ErrorIs(t, store.RegisterEvidence(ctx, "writer", ev), feed.ErrForbidden)
+	require.ErrorIs(t, store.RegisterEvidence(ctx, "stranger", ev), feed.ErrForbidden)
+}
+
+func TestFeedLedger_EvidenceProjectScopeAndSelector(t *testing.T) {
+	db := productionFeedDB(t)
+	ctx := context.Background()
+	ledger := feed.NewLedger(NewFeedStore(db))
+	grant(t, ledger, ctx, "alice", "a")
+	grant(t, ledger, ctx, "bob", "b")
+	ev := feed.Evidence{EvidenceID: "shared-id", Project: "a", Version: "1", SHA256: digest("{}"), Selector: "root", Content: "{}"}
+	require.NoError(t, ledger.RegisterEvidence(ctx, "alice", ev))
+	changed := ev
+	changed.Selector = "other"
+	require.ErrorIs(t, ledger.RegisterEvidence(ctx, "alice", changed), feed.ErrConflict)
+	changed.Project = "b"
+	changed.Content = `{"b":true}`
+	changed.SHA256 = digest(changed.Content)
+	require.NoError(t, ledger.RegisterEvidence(ctx, "bob", changed))
+	event := newFeedEvent("a", "post")
+	event.EvidenceRefs = []*loomv1.EvidenceRef{{EvidenceId: ev.EvidenceID, Version: "1", Sha256: ev.SHA256, Selector: "other"}}
+	_, err := ledger.Append(ctx, "alice", &loomv1.AppendFeedRequest{Event: event, IdempotencyKey: "wrong-selector"})
+	require.ErrorIs(t, err, feed.ErrValidation)
+	event.EvidenceRefs[0].Selector = "root"
+	_, err = ledger.Append(ctx, "alice", &loomv1.AppendFeedRequest{Event: event, IdempotencyKey: "good"})
+	require.NoError(t, err)
+	event.ProjectId = "b"
+	_, err = ledger.Append(ctx, "bob", &loomv1.AppendFeedRequest{Event: event, IdempotencyKey: "wrong-project-digest"})
+	require.ErrorIs(t, err, feed.ErrValidation)
+	var n int
+	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM feed_evidence WHERE evidence_id='shared-id'").Scan(&n))
+	require.Equal(t, 2, n)
+}
+
+func TestFeedLedger_CursorScopeTamperingAndRestart(t *testing.T) {
+	db := productionFeedDB(t)
+	ctx := context.Background()
+	ledger := feed.NewLedger(NewFeedStore(db))
+	grant(t, ledger, ctx, "alice", "a")
+	grant(t, ledger, ctx, "alice", "b")
+	require.NoError(t, ledger.GrantAccess(ctx, "alice", "a", "bob", true, false))
+	for i := 0; i < 2; i++ {
+		_, err := ledger.Append(ctx, "alice", &loomv1.AppendFeedRequest{Event: newFeedEvent("a", "post"), IdempotencyKey: fmt.Sprint(i)})
+		require.NoError(t, err)
+	}
+	p, err := ledger.Read(ctx, "alice", &loomv1.ReadFeedRequest{Project: "a", Limit: 1})
+	require.NoError(t, err)
+	require.Equal(t, "alice", p.EffectivePrincipalId)
+	require.NotEmpty(t, p.RequestId)
+	require.NotEmpty(t, p.ServerBuild)
+	require.Equal(t, "1", p.ReplayFloor)
+	for _, c := range []struct{ principal, project, cursor string }{{"alice", "b", p.NextCursor}, {"bob", "a", p.NextCursor}, {"alice", "a", "999:999"}, {"alice", "a", "x" + p.NextCursor}} {
+		_, err = ledger.Read(ctx, c.principal, &loomv1.ReadFeedRequest{Project: c.project, Cursor: c.cursor})
+		require.ErrorIs(t, err, feed.ErrInvalidCursor)
+	}
+	// New ledger instance on the same DB preserves valid cursors.
+	reopened := feed.NewLedger(NewFeedStore(db))
+	read, err := reopened.Read(ctx, "alice", &loomv1.ReadFeedRequest{Project: "a", Cursor: p.NextCursor})
+	require.NoError(t, err)
+	require.Len(t, read.Events, 1)
+	// Independent database generation cannot authenticate the cursor.
+	fresh := feed.NewLedger(NewFeedStore(productionFeedDB(t)))
+	grant(t, fresh, ctx, "alice", "a")
+	_, err = fresh.Read(ctx, "alice", &loomv1.ReadFeedRequest{Project: "a", Cursor: p.NextCursor})
+	require.ErrorIs(t, err, feed.ErrInvalidCursor)
+	// Restore/truncation with the same key but lower max cannot silently skip.
+	_, err = db.Exec("DELETE FROM feed_events WHERE project='a' AND seq=2")
+	require.NoError(t, err)
+	_, err = ledger.Read(ctx, "alice", &loomv1.ReadFeedRequest{Project: "a", Cursor: p.NextCursor})
+	require.ErrorIs(t, err, feed.ErrInvalidCursor)
+	var count int
+	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM feed_audit WHERE request_id=? AND operation='read'", p.RequestId).Scan(&count))
+	require.Equal(t, 1, count)
+	var invalid int
+	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM feed_audit WHERE error_code='invalid_cursor'").Scan(&invalid))
+	require.GreaterOrEqual(t, invalid, 4)
+}
+
+func TestFeedLedger_AuditStorageFailureNotValidation(t *testing.T) {
+	db := productionFeedDB(t)
+	ctx := context.Background()
+	ledger := feed.NewLedger(NewFeedStore(db))
+	grant(t, ledger, ctx, "alice", "a")
+	_, err := db.Exec("DROP TABLE feed_evidence")
+	require.NoError(t, err)
+	e := newFeedEvent("a", "post")
+	e.EvidenceRefs = []*loomv1.EvidenceRef{{EvidenceId: "missing", Version: "1", Sha256: digest("{}")}}
+	_, err = ledger.Append(ctx, "alice", &loomv1.AppendFeedRequest{Event: e, IdempotencyKey: "key"})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, feed.ErrValidation)
+	var code, id string
+	require.NoError(t, db.QueryRow("SELECT error_code,request_id FROM feed_audit WHERE operation='append'").Scan(&code, &id))
+	require.Equal(t, "internal", code)
+	require.True(t, strings.HasPrefix(id, "req_"))
+}
+
+func TestFeedUpgrade_MultipleLegacyManagersQuarantined(t *testing.T) {
+	db := productionFeedDB(t)
+	ctx := context.Background()
+	mig, err := NewMigrator(db, observability.NewNoOpTracer())
+	require.NoError(t, err)
+	require.NoError(t, mig.MigrateDown(ctx, 1))
+	_, err = db.Exec(`INSERT INTO feed_project_acl(project,principal,can_read,can_append,can_manage) VALUES('ambiguous','alice',1,1,1),('ambiguous','bob',1,1,1)`)
+	require.NoError(t, err)
+	require.NoError(t, mig.MigrateUp(ctx))
+	ledger := feed.NewLedger(NewFeedStore(db))
+	for _, p := range []string{"alice", "bob", "stranger"} {
+		require.ErrorIs(t, ledger.GrantAccess(ctx, p, "ambiguous", p, true, true), feed.ErrForbidden)
+		_, err := ledger.Read(ctx, p, &loomv1.ReadFeedRequest{Project: "ambiguous"})
+		require.ErrorIs(t, err, feed.ErrForbidden)
+	}
+	var quarantine int
+	require.NoError(t, db.QueryRow("SELECT quarantined FROM feed_projects WHERE project='ambiguous'").Scan(&quarantine))
+	require.Equal(t, 1, quarantine)
 }

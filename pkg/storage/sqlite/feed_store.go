@@ -20,6 +20,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"google.golang.org/protobuf/encoding/protojson"
 	"time"
 
 	loomv1 "github.com/teradata-labs/loom/gen/go/loom/v1"
@@ -42,6 +43,77 @@ func NewFeedStore(db *sql.DB) *FeedStore {
 // Compile-time interface check.
 var _ feed.Store = (*FeedStore)(nil)
 
+// beginWrite acquires SQLite's write reservation before any authorization or
+// read-modify-write operation. This works across pools, processes and drivers.
+func (s *FeedStore) beginWrite(ctx context.Context) (*sql.Tx, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE feed_metadata SET id=id WHERE id=1"); err != nil {
+		_ = tx.Rollback()
+		return nil, err
+	}
+	return tx, nil
+}
+
+func retryFeedWrite(ctx context.Context, write func() error) error {
+	const maxAttempts = 10
+	for attempt := 1; ; attempt++ {
+		err := write()
+		if err == nil || !sqlitedriver.IsBusy(err) || attempt >= maxAttempts {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt) * 5 * time.Millisecond):
+		}
+	}
+}
+
+type feedQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func projectAccess(ctx context.Context, q feedQueryer, principal, project string) (bool, bool, bool, error) {
+	if principal == "" {
+		return false, false, false, nil
+	}
+	var r, a, m int
+	err := q.QueryRowContext(ctx, "SELECT a.can_read,a.can_append,a.can_manage FROM feed_project_acl a JOIN feed_projects p ON p.project=a.project WHERE a.project=? AND a.principal=? AND p.quarantined=0", project, principal).Scan(&r, &a, &m)
+	if err == sql.ErrNoRows {
+		return false, false, false, nil
+	}
+	if err != nil {
+		return false, false, false, fmt.Errorf("read project access: %w", err)
+	}
+	return r == 1, a == 1, m == 1, nil
+}
+func (s *FeedStore) CursorKey(ctx context.Context) ([]byte, error) {
+	var key []byte
+	if err := s.db.QueryRowContext(ctx, "SELECT cursor_key FROM feed_metadata WHERE id=1").Scan(&key); err != nil {
+		return nil, err
+	}
+	if len(key) != 0 {
+		return key, nil
+	}
+	// Generate the HMAC key with the OS CSPRNG. A conditional write means a
+	// racing reader cannot replace the winner's key.
+	candidate := make([]byte, 32)
+	if _, err := rand.Read(candidate); err != nil {
+		return nil, err
+	}
+	if err := retryFeedWrite(ctx, func() error {
+		_, err := s.db.ExecContext(ctx, "UPDATE feed_metadata SET cursor_key=? WHERE id=1 AND length(cursor_key)=0", candidate)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	err := s.db.QueryRowContext(ctx, "SELECT cursor_key FROM feed_metadata WHERE id=1").Scan(&key)
+	return key, err
+}
+
 func (s *FeedStore) Append(ctx context.Context, principal, project, eventID, contentHash, idempotencyKey string, envelope []byte) (*feed.Receipt, error) {
 	// SQLite's busy_timeout does not resolve SQLITE_BUSY_SNAPSHOT, which a
 	// deferred transaction hits when its snapshot is stale by the time it first
@@ -63,11 +135,31 @@ func (s *FeedStore) Append(ctx context.Context, principal, project, eventID, con
 }
 
 func (s *FeedStore) appendOnce(ctx context.Context, principal, project, eventID, contentHash, idempotencyKey string, envelope []byte) (*feed.Receipt, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.beginWrite(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin feed append transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	// Authorization and evidence validity are checked inside this same reserved
+	// transaction, so revocation or registration cannot race the committing write.
+	_, canAppend, _, err := projectAccess(ctx, tx, principal, project)
+	if err != nil {
+		return nil, err
+	}
+	if !canAppend {
+		return nil, feed.ErrForbidden
+	}
+	var event loomv1.FeedEvent
+	if err := protojson.Unmarshal(envelope, &event); err != nil {
+		return nil, fmt.Errorf("%w: invalid event envelope", feed.ErrValidation)
+	}
+	if event.ProjectId != project {
+		return nil, fmt.Errorf("%w: event project mismatch", feed.ErrValidation)
+	}
+	if err := validateEvidenceRefs(ctx, tx, project, event.EvidenceRefs); err != nil {
+		return nil, err
+	}
 
 	// Resolve idempotency before assigning a sequence.
 	var existingEventID, existingHash string
@@ -104,7 +196,7 @@ func (s *FeedStore) appendOnce(ctx context.Context, principal, project, eventID,
 
 	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO feed_events (project, seq, event_id, content_hash, author, principal_kind, delegation_id, recorded_at, envelope)
-		 VALUES (?, ?, ?, ?, ?, '', '', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?)`,
+		 VALUES (?, ?, ?, ?, ?, 'authenticated_principal', '', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?)`,
 		project, seq, eventID, contentHash, principal, string(envelope),
 	); err != nil {
 		return nil, fmt.Errorf("insert feed event: %w", err)
@@ -134,7 +226,19 @@ func (s *FeedStore) receiptByEventID(ctx context.Context, tx *sql.Tx, eventID st
 	return &feed.Receipt{EventID: eventID, Seq: seq, ContentHash: hash}, nil
 }
 
-func (s *FeedStore) ReadPage(ctx context.Context, project string, after, through int64, limit int32) ([]feed.Event, error) {
+func (s *FeedStore) ReadPage(ctx context.Context, principal, project string, after, through int64, limit int32) ([]feed.Event, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	canRead, _, _, err := projectAccess(ctx, tx, principal, project)
+	if err != nil {
+		return nil, err
+	}
+	if !canRead {
+		return nil, feed.ErrForbidden
+	}
 	q := `SELECT project, seq, event_id, content_hash, author, principal_kind, delegation_id, recorded_at, envelope
 	      FROM feed_events WHERE project = ? AND seq > ? AND seq <= ? ORDER BY seq ASC`
 	args := []any{project, after, through}
@@ -142,7 +246,7 @@ func (s *FeedStore) ReadPage(ctx context.Context, project string, after, through
 		q += " LIMIT ?"
 		args = append(args, limit)
 	}
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := tx.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("read feed page: %w", err)
 	}
@@ -174,57 +278,61 @@ func (s *FeedStore) MaxSeq(ctx context.Context, project string) (int64, error) {
 }
 
 func (s *FeedStore) RegisterEvidence(ctx context.Context, principal string, ev feed.Evidence) error {
-	// Re-registering the same (evidence_id, version) is a no-op only when the
-	// immutable content (project, sha256, content) is identical; otherwise it
-	// is a conflict, so a client cannot silently clobber or alias an existing
-	// artifact.
-	var project, sha256, content string
-	err := s.db.QueryRowContext(ctx,
-		`SELECT project, sha256, content FROM feed_evidence WHERE evidence_id = ? AND version = ?`,
-		ev.EvidenceID, ev.Version,
-	).Scan(&project, &sha256, &content)
-	switch {
-	case err == nil:
-		if project != ev.Project || sha256 != ev.SHA256 || content != ev.Content {
-			return feed.ErrConflict
+	if err := feed.ValidateEvidence(ev); err != nil {
+		return err
+	}
+	return retryFeedWrite(ctx, func() error {
+		tx, err := s.beginWrite(ctx)
+		if err != nil {
+			return err
 		}
-		return nil
-	case err != sql.ErrNoRows:
-		return fmt.Errorf("lookup evidence %s@%s: %w", ev.EvidenceID, ev.Version, err)
-	}
-	if _, err := s.db.ExecContext(ctx, `
-		INSERT INTO feed_evidence (evidence_id, project, version, sha256, selector, author, recorded_at, content)
-		VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?)`,
-		ev.EvidenceID, ev.Project, ev.Version, ev.SHA256, ev.Selector, principal, ev.Content,
-	); err != nil {
-		return fmt.Errorf("register evidence: %w", err)
-	}
-	return nil
+		defer func() { _ = tx.Rollback() }()
+		_, canAppend, _, err := projectAccess(ctx, tx, principal, ev.Project)
+		if err != nil {
+			return err
+		}
+		if !canAppend {
+			return feed.ErrForbidden
+		}
+		var digest, selector, content string
+		err = tx.QueryRowContext(ctx, `SELECT sha256,selector,content FROM feed_evidence WHERE project=? AND evidence_id=? AND version=?`, ev.Project, ev.EvidenceID, ev.Version).Scan(&digest, &selector, &content)
+		if err == nil {
+			if digest != ev.SHA256 || selector != ev.Selector || content != ev.Content {
+				return feed.ErrConflict
+			}
+			return tx.Commit()
+		}
+		if err != sql.ErrNoRows {
+			return fmt.Errorf("lookup evidence: %w", err)
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO feed_evidence (evidence_id,project,version,sha256,selector,author,recorded_at,content)
+  VALUES (?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?)`, ev.EvidenceID, ev.Project, ev.Version, ev.SHA256, ev.Selector, principal, ev.Content); err != nil {
+			return fmt.Errorf("register evidence: %w", err)
+		}
+		return tx.Commit()
+	})
 }
-
 func (s *FeedStore) ValidateEvidenceRefs(ctx context.Context, project string, refs []*loomv1.EvidenceRef) error {
+	return validateEvidenceRefs(ctx, s.db, project, refs)
+}
+func validateEvidenceRefs(ctx context.Context, q feedQueryer, project string, refs []*loomv1.EvidenceRef) error {
 	for _, r := range refs {
-		var evProject, evSHA string
-		err := s.db.QueryRowContext(ctx,
-			`SELECT project, sha256 FROM feed_evidence WHERE evidence_id = ? AND version = ?`,
-			r.EvidenceId, r.Version,
-		).Scan(&evProject, &evSHA)
-		switch {
-		case err == sql.ErrNoRows:
-			return fmt.Errorf("evidence %s@%s is not registered", r.EvidenceId, r.Version)
-		case err != nil:
-			return fmt.Errorf("lookup evidence %s@%s: %w", r.EvidenceId, r.Version, err)
+		if r == nil || r.EvidenceId == "" || r.Version == "" || !feed.ValidDigest(r.Sha256) || !feed.ValidSelector(r.Selector) {
+			return fmt.Errorf("%w: malformed evidence reference", feed.ErrValidation)
 		}
-		if evProject != project {
-			// A reference from another project is indistinguishable from a
-			// missing artifact, so the denial does not disclose the project.
-			return fmt.Errorf("evidence %s@%s is not registered", r.EvidenceId, r.Version)
+		var digest, selector, content string
+		err := q.QueryRowContext(ctx, `SELECT sha256,selector,content FROM feed_evidence WHERE project=? AND evidence_id=? AND version=?`, project, r.EvidenceId, r.Version).Scan(&digest, &selector, &content)
+		if err == sql.ErrNoRows {
+			return fmt.Errorf("%w: evidence reference unavailable", feed.ErrValidation)
 		}
-		if r.Sha256 == "" {
-			return fmt.Errorf("evidence %s@%s reference requires a sha256 digest", r.EvidenceId, r.Version)
+		if err != nil {
+			return fmt.Errorf("lookup evidence: %w", err)
 		}
-		if r.Sha256 != evSHA {
-			return fmt.Errorf("evidence %s@%s digest mismatch", r.EvidenceId, r.Version)
+		if r.Sha256 != digest || r.Selector != selector {
+			return fmt.Errorf("%w: evidence reference unavailable", feed.ErrValidation)
+		}
+		if err := feed.ValidateEvidence(feed.Evidence{EvidenceID: r.EvidenceId, Project: project, Version: r.Version, SHA256: digest, Selector: selector, Content: content}); err != nil {
+			return fmt.Errorf("%w: evidence reference unavailable", feed.ErrValidation)
 		}
 	}
 	return nil
@@ -235,11 +343,14 @@ func (s *FeedStore) RecordAudit(ctx context.Context, principal, project, operati
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO feed_audit (audit_id, operation, principal, project, event_id, outcome, error_code, recorded_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
-		auditID, operation, principal, project, eventID, outcome, errorCode,
-	)
+	err = retryFeedWrite(ctx, func() error {
+		_, err := s.db.ExecContext(ctx, `
+		INSERT INTO feed_audit (audit_id, operation, principal, project, event_id, outcome, error_code, request_id, recorded_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
+			auditID, operation, principal, project, eventID, outcome, errorCode, feed.RequestID(ctx),
+		)
+		return err
+	})
 	if err != nil {
 		return fmt.Errorf("record audit: %w", err)
 	}
@@ -254,53 +365,54 @@ func newAuditID() (string, error) {
 	return "aud_" + hex.EncodeToString(b[:]), nil
 }
 
-func (s *FeedStore) GrantProjectAccess(ctx context.Context, project, target string, canRead, canAppend, canManage bool) error {
-	read, appendv, manage := 0, 0, 0
-	if canRead {
-		read = 1
+func (s *FeedStore) GrantProjectAccess(ctx context.Context, principal, project, target string, canRead, canAppend bool) error {
+	if principal == "" || project == "" || target == "" {
+		return feed.ErrValidation
 	}
-	if canAppend {
-		appendv = 1
-	}
-	if canManage {
-		manage = 1
-	}
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO feed_project_acl (project, principal, can_read, can_append, can_manage)
-		VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT (project, principal) DO UPDATE SET
-			can_read = excluded.can_read,
-			can_append = excluded.can_append,
-			can_manage = excluded.can_manage`,
-		project, target, read, appendv, manage,
-	)
-	if err != nil {
-		return fmt.Errorf("grant project access: %w", err)
-	}
-	return nil
+	return retryFeedWrite(ctx, func() error {
+		tx, err := s.beginWrite(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		_, _, manage, err := projectAccess(ctx, tx, principal, project)
+		if err != nil {
+			return err
+		}
+		if !manage {
+			if target != principal {
+				return feed.ErrForbidden
+			}
+			// INSERT is a unique atomic claim. Migration reserved historical projects,
+			// including those with no ACL, so a stranger cannot take them over.
+			res, err := tx.ExecContext(ctx, `INSERT INTO feed_projects(project) VALUES (?) ON CONFLICT(project) DO NOTHING`, project)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return feed.ErrForbidden
+			}
+			if _, err = tx.ExecContext(ctx, `INSERT INTO feed_project_acl(project,principal,can_read,can_append,can_manage) VALUES(?,?,1,1,1)`, project, principal); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+		if target == principal {
+			return fmt.Errorf("%w: an owner cannot grant access to themselves", feed.ErrValidation)
+		}
+		// Preserve any existing manager; no API call can demote an owner.
+		if _, err = tx.ExecContext(ctx, `INSERT INTO feed_project_acl(project,principal,can_read,can_append,can_manage) VALUES(?,?,?,?,0)
+    ON CONFLICT(project,principal) DO UPDATE SET can_read=excluded.can_read,can_append=excluded.can_append WHERE feed_project_acl.can_manage=0`, project, target, canRead, canAppend); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
 }
 
 func (s *FeedStore) ProjectAccess(ctx context.Context, principal, project string) (bool, bool, bool, error) {
-	var canRead, canAppend, canManage int
-	err := s.db.QueryRowContext(ctx,
-		`SELECT can_read, can_append, can_manage FROM feed_project_acl WHERE project = ? AND principal = ?`,
-		project, principal,
-	).Scan(&canRead, &canAppend, &canManage)
-	if err == sql.ErrNoRows {
-		return false, false, false, nil
-	}
-	if err != nil {
-		return false, false, false, fmt.Errorf("read project access: %w", err)
-	}
-	return canRead == 1, canAppend == 1, canManage == 1, nil
-}
-
-func (s *FeedStore) ProjectACLCount(ctx context.Context, project string) (int, error) {
-	var count int
-	if err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM feed_project_acl WHERE project = ?`, project,
-	).Scan(&count); err != nil {
-		return 0, fmt.Errorf("count project acl: %w", err)
-	}
-	return count, nil
+	return projectAccess(ctx, s.db, principal, project)
 }

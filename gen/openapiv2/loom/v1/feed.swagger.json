@@ -96,7 +96,7 @@
     },
     "/v1/feed:grant-access": {
       "post": {
-        "summary": "GrantAccess grants read/append rights on a project to a principal.\nThe caller must hold append rights on the project (or be creating it).",
+        "summary": "GrantAccess grants read/append rights on a project to a principal.\nThe caller must hold manage rights, or atomically create a new unreserved project by self-grant.",
         "operationId": "FeedService_GrantAccess",
         "responses": {
           "200": {
@@ -129,7 +129,7 @@
     },
     "/v1/feed:register-evidence": {
       "post": {
-        "summary": "RegisterEvidence durably records an artifact in the project-scoped\nevidence registry. The author is server-derived from the authenticated\nprincipal; re-registering the same (evidence_id, version) is a no-op.",
+        "summary": "RegisterEvidence durably records an artifact in the project-scoped\nevidence registry. The author is server-derived from the authenticated\nprincipal; identical content for (project, evidence_id, version) is a no-op; changed content conflicts.",
         "operationId": "FeedService_RegisterEvidence",
         "responses": {
           "200": {
@@ -482,7 +482,7 @@
         },
         "content": {
           "type": "string",
-          "description": "The artifact content as a JSON payload (opaque to the registry)."
+          "description": "Exact UTF-8 JSON bytes attested by the canonical lower-case SHA-256; selector is an opaque exact-match identifier."
         }
       }
     },

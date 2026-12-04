@@ -44,10 +44,10 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 //
 // FeedService is the durable, append-only project event log that powers the
-// human-agent collaboration feed. It is the authoritative record: every
+// human-agent collaboration feed. It records immutable generic events: every
 // event is immutable, server-sequenced per project, and idempotent on
 // (principal, project, idempotency_key). The bus and shared memory are
-// projections of this log — never the other way around.
+// separate consumers; this service does not enforce Workbench approval or delegation policy.
 type FeedServiceClient interface {
 	// AppendFeed commits one event to a project's log. The author is
 	// server-derived from the authenticated principal, never a body field.
@@ -60,11 +60,11 @@ type FeedServiceClient interface {
 	// presentation choice.
 	ReadFeed(ctx context.Context, in *ReadFeedRequest, opts ...grpc.CallOption) (*ReadFeedResponse, error)
 	// GrantAccess grants read/append rights on a project to a principal.
-	// The caller must hold append rights on the project (or be creating it).
+	// The caller must hold manage rights, or atomically create a new unreserved project by self-grant.
 	GrantAccess(ctx context.Context, in *GrantAccessRequest, opts ...grpc.CallOption) (*GrantAccessResponse, error)
 	// RegisterEvidence durably records an artifact in the project-scoped
 	// evidence registry. The author is server-derived from the authenticated
-	// principal; re-registering the same (evidence_id, version) is a no-op.
+	// principal; identical content for (project, evidence_id, version) is a no-op; changed content conflicts.
 	RegisterEvidence(ctx context.Context, in *RegisterEvidenceRequest, opts ...grpc.CallOption) (*RegisterEvidenceResponse, error)
 }
 
@@ -121,10 +121,10 @@ func (c *feedServiceClient) RegisterEvidence(ctx context.Context, in *RegisterEv
 // for forward compatibility.
 //
 // FeedService is the durable, append-only project event log that powers the
-// human-agent collaboration feed. It is the authoritative record: every
+// human-agent collaboration feed. It records immutable generic events: every
 // event is immutable, server-sequenced per project, and idempotent on
 // (principal, project, idempotency_key). The bus and shared memory are
-// projections of this log — never the other way around.
+// separate consumers; this service does not enforce Workbench approval or delegation policy.
 type FeedServiceServer interface {
 	// AppendFeed commits one event to a project's log. The author is
 	// server-derived from the authenticated principal, never a body field.
@@ -137,11 +137,11 @@ type FeedServiceServer interface {
 	// presentation choice.
 	ReadFeed(context.Context, *ReadFeedRequest) (*ReadFeedResponse, error)
 	// GrantAccess grants read/append rights on a project to a principal.
-	// The caller must hold append rights on the project (or be creating it).
+	// The caller must hold manage rights, or atomically create a new unreserved project by self-grant.
 	GrantAccess(context.Context, *GrantAccessRequest) (*GrantAccessResponse, error)
 	// RegisterEvidence durably records an artifact in the project-scoped
 	// evidence registry. The author is server-derived from the authenticated
-	// principal; re-registering the same (evidence_id, version) is a no-op.
+	// principal; identical content for (project, evidence_id, version) is a no-op; changed content conflicts.
 	RegisterEvidence(context.Context, *RegisterEvidenceRequest) (*RegisterEvidenceResponse, error)
 	mustEmbedUnimplementedFeedServiceServer()
 }

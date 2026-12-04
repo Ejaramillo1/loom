@@ -984,7 +984,7 @@ type RegisterEvidenceRequest struct {
 	Version    string                 `protobuf:"bytes,3,opt,name=version,proto3" json:"version,omitempty"`
 	Sha256     string                 `protobuf:"bytes,4,opt,name=sha256,proto3" json:"sha256,omitempty"`
 	Selector   string                 `protobuf:"bytes,5,opt,name=selector,proto3" json:"selector,omitempty"`
-	// The artifact content as a JSON payload (opaque to the registry).
+	// Exact UTF-8 JSON bytes attested by the canonical lower-case SHA-256; selector is an opaque exact-match identifier.
 	Content       string `protobuf:"bytes,6,opt,name=content,proto3" json:"content,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

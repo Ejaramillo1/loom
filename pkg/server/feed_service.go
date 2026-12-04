@@ -17,6 +17,8 @@ package server
 import (
 	"context"
 	"errors"
+	"google.golang.org/grpc"
+	"strings"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -54,7 +56,7 @@ func (s *FeedServiceImpl) AppendFeed(ctx context.Context, req *loomv1.AppendFeed
 	}
 	resp, err := s.ledger.Append(ctx, principal, req)
 	if err != nil {
-		return nil, feedStatusError(err)
+		return nil, s.feedStatusError(ctx, err)
 	}
 	return resp, nil
 }
@@ -67,7 +69,7 @@ func (s *FeedServiceImpl) ReadFeed(ctx context.Context, req *loomv1.ReadFeedRequ
 	}
 	resp, err := s.ledger.Read(ctx, principal, req)
 	if err != nil {
-		return nil, feedStatusError(err)
+		return nil, s.feedStatusError(ctx, err)
 	}
 	return resp, nil
 }
@@ -78,11 +80,8 @@ func (s *FeedServiceImpl) GrantAccess(ctx context.Context, req *loomv1.GrantAcce
 	if err != nil {
 		return nil, err
 	}
-	if req == nil || req.Project == "" || req.Principal == "" {
-		return nil, status.Error(codes.InvalidArgument, "project and principal are required")
-	}
-	if err := s.ledger.GrantAccess(ctx, principal, req.Project, req.Principal, req.CanRead, req.CanAppend); err != nil {
-		return nil, feedStatusError(err)
+	if err := s.ledger.GrantAccess(ctx, principal, req.GetProject(), req.GetPrincipal(), req.GetCanRead(), req.GetCanAppend()); err != nil {
+		return nil, s.feedStatusError(ctx, err)
 	}
 	return &loomv1.GrantAccessResponse{Ok: true}, nil
 }
@@ -94,18 +93,8 @@ func (s *FeedServiceImpl) RegisterEvidence(ctx context.Context, req *loomv1.Regi
 	if err != nil {
 		return nil, err
 	}
-	if req == nil || req.EvidenceId == "" || req.Project == "" || req.Version == "" || req.Sha256 == "" {
-		return nil, status.Error(codes.InvalidArgument, "evidence_id, project, version and sha256 are required")
-	}
-	if err := s.ledger.RegisterEvidence(ctx, principal, feed.Evidence{
-		EvidenceID: req.EvidenceId,
-		Project:    req.Project,
-		Version:    req.Version,
-		SHA256:     req.Sha256,
-		Selector:   req.Selector,
-		Content:    req.Content,
-	}); err != nil {
-		return nil, feedStatusError(err)
+	if err := s.ledger.RegisterEvidence(ctx, principal, feed.Evidence{EvidenceID: req.GetEvidenceId(), Project: req.GetProject(), Version: req.GetVersion(), SHA256: req.GetSha256(), Selector: req.GetSelector(), Content: req.GetContent()}); err != nil {
+		return nil, s.feedStatusError(ctx, err)
 	}
 	return &loomv1.RegisterEvidenceResponse{Ok: true}, nil
 }
@@ -116,26 +105,55 @@ func (s *FeedServiceImpl) RegisterEvidence(ctx context.Context, req *loomv1.Regi
 // authenticator, which attaches claims to the context. The legacy x-user-id
 // header and the default-user fallback set no claims.
 func requirePrincipal(ctx context.Context) (string, error) {
-	if _, ok := supabase.JWTFromContext(ctx); !ok {
+	claims, ok := supabase.JWTFromContext(ctx)
+	subject, _ := claims["sub"].(string)
+	if !ok || subject == "" || subject != types.UserIDFromContext(ctx) {
 		return "", status.Error(codes.Unauthenticated, "verified authentication required")
 	}
-	p := types.UserIDFromContext(ctx)
-	if p == "" {
-		return "", status.Error(codes.Unauthenticated, "authentication required")
-	}
-	return p, nil
+	return subject, nil
 }
 
-// feedStatusError maps feed domain errors to gRPC status codes.
-func feedStatusError(err error) error {
+// FeedAuditInterceptor runs before JWT and legacy identity interceptors. It
+// stamps a request ID and records rejections without trusting unverified claims.
+func FeedAuditInterceptor(ledger *feed.Ledger) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if !strings.HasPrefix(info.FullMethod, "/loom.v1.FeedService/") {
+			return handler(ctx, req)
+		}
+		ctx = feed.WithRequestID(ctx)
+		resp, err := handler(ctx, req)
+		if status.Code(err) == codes.Unauthenticated {
+			project, op := "", ""
+			switch r := req.(type) {
+			case *loomv1.AppendFeedRequest:
+				project, op = r.GetEvent().GetProjectId(), "append"
+			case *loomv1.ReadFeedRequest:
+				project, op = r.GetProject(), "read"
+			case *loomv1.RegisterEvidenceRequest:
+				project, op = r.GetProject(), "register_evidence"
+			case *loomv1.GrantAccessRequest:
+				project, op = r.GetProject(), "grant_access"
+			}
+			ledger.Audit(ctx, "", project, op, "", feed.ErrUnauthenticated)
+		}
+		return resp, err
+	}
+}
+
+// feedStatusError maps only stable public outcome codes. Storage diagnostics
+// are logged server-side with the request ID, never returned to the client.
+func (s *FeedServiceImpl) feedStatusError(ctx context.Context, err error) error {
 	switch {
 	case errors.Is(err, feed.ErrForbidden):
-		return status.Error(codes.PermissionDenied, err.Error())
+		return status.Error(codes.PermissionDenied, "feed access denied")
 	case errors.Is(err, feed.ErrConflict):
-		return status.Error(codes.AlreadyExists, err.Error())
-	case errors.Is(err, feed.ErrInvalidCursor), errors.Is(err, feed.ErrValidation):
+		return status.Error(codes.AlreadyExists, "feed immutable content conflict")
+	case errors.Is(err, feed.ErrInvalidCursor):
+		return status.Error(codes.InvalidArgument, "invalid feed cursor")
+	case errors.Is(err, feed.ErrValidation):
 		return status.Error(codes.InvalidArgument, err.Error())
 	default:
-		return status.Error(codes.Internal, err.Error())
+		s.logger.Error("feed storage operation failed", zap.String("request_id", feed.RequestID(ctx)), zap.Error(err))
+		return status.Error(codes.Internal, "feed storage operation failed")
 	}
 }

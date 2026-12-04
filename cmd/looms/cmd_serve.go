@@ -2780,6 +2780,9 @@ func runServe(cmd *cobra.Command, args []string) {
 	// When auth is disabled, only the legacy interceptor runs (unchanged behavior).
 	unaryInterceptors := make([]grpc.UnaryServerInterceptor, 0, 2)
 	streamInterceptors := make([]grpc.StreamServerInterceptor, 0, 2)
+	if feedLedger != nil {
+		unaryInterceptors = append(unaryInterceptors, server.FeedAuditInterceptor(feedLedger))
+	}
 	if config.Server.Auth.Enabled {
 		authr, err := server.NewAuthenticator(context.Background(), buildServerAuthConfig(config, logger))
 		if err != nil {
@@ -4047,6 +4050,13 @@ func runServe(cmd *cobra.Command, args []string) {
 		}
 
 		httpSrv = server.NewHTTPServerWithCORS(loomService, httpAddr, addr, logger, corsConfig)
+		if tlsManager != nil {
+			clientTLS, err := tlsManager.GatewayClientTLSConfig(config.Server.Host)
+			if err != nil {
+				logger.Fatal("failed to configure gateway TLS", zap.Error(err))
+			}
+			httpSrv.SetGatewayTransportCredentials(credentials.NewTLS(clientTLS))
+		}
 
 		// Wire UI apps to HTTP endpoint for browser access
 		if uiRegistry != nil && uiRegistry.Count() > 0 {

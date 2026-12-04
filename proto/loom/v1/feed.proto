@@ -22,10 +22,10 @@ import "google/protobuf/struct.proto";
 option go_package = "github.com/teradata-labs/loom/gen/go/loom/v1;loomv1";
 
 // FeedService is the durable, append-only project event log that powers the
-// human-agent collaboration feed. It is the authoritative record: every
+// human-agent collaboration feed. It records immutable generic events: every
 // event is immutable, server-sequenced per project, and idempotent on
 // (principal, project, idempotency_key). The bus and shared memory are
-// projections of this log — never the other way around.
+// separate consumers; this service does not enforce Workbench approval or delegation policy.
 service FeedService {
   // AppendFeed commits one event to a project's log. The author is
   // server-derived from the authenticated principal, never a body field.
@@ -47,7 +47,7 @@ service FeedService {
   }
 
   // GrantAccess grants read/append rights on a project to a principal.
-  // The caller must hold append rights on the project (or be creating it).
+  // The caller must hold manage rights, or atomically create a new unreserved project by self-grant.
   rpc GrantAccess(GrantAccessRequest) returns (GrantAccessResponse) {
     option (google.api.http) = {
       post: "/v1/feed:grant-access"
@@ -57,7 +57,7 @@ service FeedService {
 
   // RegisterEvidence durably records an artifact in the project-scoped
   // evidence registry. The author is server-derived from the authenticated
-  // principal; re-registering the same (evidence_id, version) is a no-op.
+  // principal; identical content for (project, evidence_id, version) is a no-op; changed content conflicts.
   rpc RegisterEvidence(RegisterEvidenceRequest) returns (RegisterEvidenceResponse) {
     option (google.api.http) = {
       post: "/v1/feed:register-evidence"
@@ -188,7 +188,7 @@ message RegisterEvidenceRequest {
   string version = 3;
   string sha256 = 4;
   string selector = 5;
-  // The artifact content as a JSON payload (opaque to the registry).
+  // Exact UTF-8 JSON bytes attested by the canonical lower-case SHA-256; selector is an opaque exact-match identifier.
   string content = 6;
 }
 
