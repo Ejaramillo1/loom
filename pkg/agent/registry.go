@@ -29,6 +29,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/llm/azureopenai"
 	"github.com/teradata-labs/loom/pkg/llm/bedrock"
 	"github.com/teradata-labs/loom/pkg/llm/bedrockmantle"
+	"github.com/teradata-labs/loom/pkg/llm/chatgpt"
 	"github.com/teradata-labs/loom/pkg/llm/gemini"
 	"github.com/teradata-labs/loom/pkg/llm/huggingface"
 	"github.com/teradata-labs/loom/pkg/llm/litellm"
@@ -1443,6 +1444,8 @@ func (r *Registry) createLLMProvider(config *loomv1.LLMConfig) (LLMProvider, err
 			RateLimiterConfig: rlCfg,
 		}), nil
 
+	case chatgpt.ProviderName:
+		return chatgpt.NewClient(chatgpt.Config{Profile: os.Getenv("LOOM_LLM_CHATGPT_PROFILE"), Model: config.Model})
 	case "openai":
 		apiKey := os.Getenv("OPENAI_API_KEY")
 		if apiKey == "" {

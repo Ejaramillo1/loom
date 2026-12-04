@@ -46,6 +46,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/llm/azureopenai"
 	"github.com/teradata-labs/loom/pkg/llm/bedrock"
 	"github.com/teradata-labs/loom/pkg/llm/bedrockmantle"
+	"github.com/teradata-labs/loom/pkg/llm/chatgpt"
 	"github.com/teradata-labs/loom/pkg/llm/factory"
 	"github.com/teradata-labs/loom/pkg/llm/gemini"
 	"github.com/teradata-labs/loom/pkg/llm/huggingface"
@@ -781,6 +782,8 @@ func createProviderWithRateLimit(cfg LLMConfig, logger *zap.Logger) (agent.LLMPr
 			RateLimiterConfig: rlCfg,
 		}), nil
 
+	case chatgpt.ProviderName:
+		return chatgpt.NewClient(chatgpt.Config{Profile: cfg.ChatGPTProfile, Model: cfg.ChatGPTModel, Timeout: time.Duration(cfg.Timeout) * time.Second})
 	case "openai":
 		key := apiKey(cfg.OpenAIAPIKey, "OPENAI_API_KEY")
 		if key == "" {
@@ -939,6 +942,8 @@ func getDefaultModelForProvider(cfg *Config) string {
 			return cfg.LLM.OllamaModel
 		}
 		return "llama3.2"
+	case chatgpt.ProviderName:
+		return cfg.LLM.ChatGPTModel
 	case "openai":
 		if cfg.LLM.OpenAIModel != "" {
 			return cfg.LLM.OpenAIModel
@@ -1092,6 +1097,12 @@ func createLLMProviderFromProtoConfig(protoConfig *loomv1.LLMConfig, serverConfi
 			RateLimiterConfig: rlCfg,
 		}), nil
 
+	case chatgpt.ProviderName:
+		model := protoConfig.Model
+		if model == "" {
+			model = serverConfig.LLM.ChatGPTModel
+		}
+		return chatgpt.NewClient(chatgpt.Config{Profile: serverConfig.LLM.ChatGPTProfile, Model: model, Timeout: timeout})
 	case "openai":
 		model := protoConfig.Model
 		if model == "" {
@@ -2129,8 +2140,10 @@ func runServe(cmd *cobra.Command, args []string) {
 		OllamaModel:    config.LLM.OllamaModel,
 
 		// OpenAI
-		OpenAIAPIKey: config.LLM.OpenAIAPIKey,
-		OpenAIModel:  config.LLM.OpenAIModel,
+		ChatGPTProfile: config.LLM.ChatGPTProfile,
+		ChatGPTModel:   config.LLM.ChatGPTModel,
+		OpenAIAPIKey:   config.LLM.OpenAIAPIKey,
+		OpenAIModel:    config.LLM.OpenAIModel,
 
 		// Azure OpenAI
 		AzureOpenAIEndpoint:     config.LLM.AzureOpenAIEndpoint,
