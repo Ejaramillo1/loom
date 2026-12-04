@@ -41,6 +41,7 @@ import (
 	"github.com/teradata-labs/loom/pkg/eventlog"
 	"github.com/teradata-labs/loom/pkg/fabric"
 	fabricfactory "github.com/teradata-labs/loom/pkg/fabric/factory"
+	"github.com/teradata-labs/loom/pkg/feed"
 	"github.com/teradata-labs/loom/pkg/llm"
 	"github.com/teradata-labs/loom/pkg/llm/anthropic"
 	"github.com/teradata-labs/loom/pkg/llm/azureopenai"
@@ -1719,6 +1720,14 @@ func runServe(cmd *cobra.Command, args []string) {
 		decisionShadowStore = dsp.DecisionShadowStore()
 	}
 
+	// Extract feed store if available (optional interface).
+	var feedLedger *feed.Ledger
+	if fp, ok := storageBackend.(backend.FeedProvider); ok {
+		if fs := fp.FeedStore(); fs != nil {
+			feedLedger = feed.NewLedger(fs)
+		}
+	}
+
 	// Extract task store if available (optional interface)
 	var taskManager *task.Manager
 	var taskDecomposer *task.Decomposer
@@ -2771,6 +2780,9 @@ func runServe(cmd *cobra.Command, args []string) {
 	// When auth is disabled, only the legacy interceptor runs (unchanged behavior).
 	unaryInterceptors := make([]grpc.UnaryServerInterceptor, 0, 2)
 	streamInterceptors := make([]grpc.StreamServerInterceptor, 0, 2)
+	if feedLedger != nil {
+		unaryInterceptors = append(unaryInterceptors, server.FeedAuditInterceptor(feedLedger))
+	}
 	if config.Server.Auth.Enabled {
 		authr, err := server.NewAuthenticator(context.Background(), buildServerAuthConfig(config, logger))
 		if err != nil {
@@ -2826,6 +2838,13 @@ func runServe(cmd *cobra.Command, args []string) {
 		taskService = server.NewTaskServiceImpl(taskManager, nil, logger)
 		loomv1.RegisterTaskServiceServer(grpcServer, taskService)
 		logger.Info("Task service registered")
+	}
+
+	// Register FeedService for the durable project event log.
+	if feedLedger != nil {
+		feedService := server.NewFeedServiceImpl(feedLedger, logger)
+		loomv1.RegisterFeedServiceServer(grpcServer, feedService)
+		logger.Info("Feed service registered")
 	}
 
 	// Register GraphMemoryService for graph-backed episodic memory management.
@@ -4031,6 +4050,13 @@ func runServe(cmd *cobra.Command, args []string) {
 		}
 
 		httpSrv = server.NewHTTPServerWithCORS(loomService, httpAddr, addr, logger, corsConfig)
+		if tlsManager != nil {
+			clientTLS, err := tlsManager.GatewayClientTLSConfig(config.Server.Host)
+			if err != nil {
+				logger.Fatal("failed to configure gateway TLS", zap.Error(err))
+			}
+			httpSrv.SetGatewayTransportCredentials(credentials.NewTLS(clientTLS))
+		}
 
 		// Wire UI apps to HTTP endpoint for browser access
 		if uiRegistry != nil && uiRegistry.Count() > 0 {
