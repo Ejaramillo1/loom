@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"google.golang.org/protobuf/encoding/protojson"
 	"html"
 	"net/http"
 	"net/url"
@@ -62,12 +63,14 @@ type AppHTMLProvider interface {
 
 // HTTPServer wraps gRPC server with HTTP/REST+SSE endpoints
 type HTTPServer struct {
-	grpcServer      *MultiAgentServer
-	httpServer      *http.Server
-	logger          *zap.Logger
-	grpcAddr        string
-	corsConfig      CORSConfig
-	appHTMLProvider AppHTMLProvider
+	grpcServer          *MultiAgentServer
+	httpServer          *http.Server
+	logger              *zap.Logger
+	grpcAddr            string
+	corsConfig          CORSConfig
+	appHTMLProvider     AppHTMLProvider
+	trajectoriesEnabled bool
+	auth                *Authenticator
 }
 
 // NewHTTPServer creates an HTTP server that proxies to gRPC
@@ -101,6 +104,14 @@ func (h *HTTPServer) SetAppHTMLProvider(p AppHTMLProvider) {
 	h.appHTMLProvider = p
 }
 
+// EnableTrajectories must be called before Start.
+func (h *HTTPServer) EnableTrajectories() { h.trajectoriesEnabled = true }
+
+// SetAuthenticator enables JWT verification on the HTTP/SSE endpoints that
+// bypass the gRPC interceptor chain (the SSE weave stream). Must be called
+// before Start; nil keeps the legacy unauthenticated behavior.
+func (h *HTTPServer) SetAuthenticator(a *Authenticator) { h.auth = a }
+
 // Start starts the HTTP server
 func (h *HTTPServer) Start(ctx context.Context) error {
 	// Create gRPC-gateway mux
@@ -117,6 +128,22 @@ func (h *HTTPServer) Start(ctx context.Context) error {
 
 	// Create root mux with custom handlers
 	rootMux := http.NewServeMux()
+	if h.trajectoriesEnabled {
+		trajectoryMux := runtime.NewServeMux(runtime.WithMarshalerOption(runtime.MIMEWildcard, &runtime.JSONPb{MarshalOptions: protojson.MarshalOptions{EmitUnpopulated: true}}))
+		trajectoryOpts := append(opts, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(16<<20), grpc.MaxCallSendMsgSize(16<<20)))
+		if err := loomv1.RegisterTrajectoryServiceHandlerFromEndpoint(ctx, trajectoryMux, h.grpcAddr, trajectoryOpts); err != nil {
+			return fmt.Errorf("register trajectory gateway: %w", err)
+		}
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+
+			trajectoryMux.ServeHTTP(w, r)
+		})
+		rootMux.HandleFunc("POST /v1/projects/{project}/trajectories:append", h.handleRetiredTrajectoryAppend)
+		rootMux.Handle("GET /v1/projects/{project}/trajectories", handler)
+		rootMux.Handle("GET /v1/projects/{project}/trajectories/{trace}", handler)
+		rootMux.Handle("GET /v1/projects/{project}/trajectories/{trace}/events", handler)
+	}
 
 	// Health check
 	rootMux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -319,6 +346,23 @@ func (h *HTTPServer) handleStreamWeaveSSE(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// Authenticate (when enabled) before doing any work: the SSE stream reaches
+	// the service directly and bypasses the gRPC interceptor chain, so it must
+	// verify the bearer itself.
+	ctx := withHTTPSlotOrigin(r.Context(), r)
+	if h.auth != nil {
+		var err error
+		ctx, err = h.auth.AuthenticateHTTP(ctx, r.Header.Get("Authorization"))
+		if err != nil {
+			code := http.StatusUnauthorized
+			if status.Code(err) == codes.InvalidArgument {
+				code = http.StatusBadRequest
+			}
+			http.Error(w, status.Convert(err).Message(), code)
+			return
+		}
+	}
+
 	// Parse request body
 	var req loomv1.WeaveRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -336,8 +380,6 @@ func (h *HTTPServer) handleStreamWeaveSSE(w http.ResponseWriter, r *http.Request
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
 	}
-
-	ctx := withHTTPSlotOrigin(r.Context(), r)
 
 	// Create gRPC stream
 	stream := &sseStreamWrapper{
@@ -593,4 +635,25 @@ func (h *HTTPServer) handleAppHTML(w http.ResponseWriter, _ *http.Request, name 
 			"connect-src 'self'; frame-ancestors 'self'")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(content) // #nosec -- trusted internal app HTML served with strict CSP headers
+}
+
+// handleRetiredTrajectoryAppend authenticates and refuses the retired write
+// route without reading its body. Gateway decoding otherwise precedes service
+// authorization and can buffer arbitrarily expensive attacker-controlled input.
+func (h *HTTPServer) handleRetiredTrajectoryAppend(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if h.auth == nil || r.Header.Get("Authorization") == "" {
+		http.Error(w, "bearer token required", http.StatusUnauthorized)
+		return
+	}
+	if _, err := h.auth.AuthenticateHTTP(r.Context(), r.Header.Get("Authorization")); err != nil {
+		code := http.StatusUnauthorized
+		if status.Code(err) == codes.InvalidArgument {
+			code = http.StatusBadRequest
+		}
+		http.Error(w, status.Convert(err).Message(), code)
+		return
+	}
+	// The same result for every project; this route discloses no existence or binding.
+	http.Error(w, "trajectory archive is read-only", http.StatusForbidden)
 }
