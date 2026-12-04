@@ -44,6 +44,9 @@ func hasTrajectoryTurn(ctx Context) bool {
 
 func (a *Agent) beginTrajectoryTurn(ctx Context, mode string) Context {
 	t := trajectoryTurn{id: uuid.NewString(), session: ctx.Session().ID}
+	// A crash resume is a new capture invocation, not the interrupted turn.
+	// Its original ordinal may be unavailable, so emit a fresh turnId without
+	// a turn index rather than inventing or reusing a misleading ordinal.
 	if mode != "crash-resume" {
 		if c, ok := ctx.(interface{ TurnIndex() int64 }); ok {
 			n := c.TurnIndex()

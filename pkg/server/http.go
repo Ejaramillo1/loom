@@ -6,14 +6,12 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"google.golang.org/protobuf/encoding/protojson"
 	"html"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -138,22 +136,10 @@ func (h *HTTPServer) Start(ctx context.Context) error {
 		}
 		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
-			if r.Method == http.MethodPost {
-				body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<20))
-				if err != nil {
-					var tooLarge *http.MaxBytesError
-					if errors.As(err, &tooLarge) {
-						http.Error(w, "trajectory body too large", http.StatusRequestEntityTooLarge)
-					} else {
-						http.Error(w, "invalid trajectory body", 400)
-					}
-					return
-				}
-				r.Body = io.NopCloser(bytes.NewReader(body))
-			}
+
 			trajectoryMux.ServeHTTP(w, r)
 		})
-		rootMux.Handle("POST /v1/projects/{project}/trajectories:append", handler)
+		rootMux.HandleFunc("POST /v1/projects/{project}/trajectories:append", h.handleRetiredTrajectoryAppend)
 		rootMux.Handle("GET /v1/projects/{project}/trajectories", handler)
 		rootMux.Handle("GET /v1/projects/{project}/trajectories/{trace}", handler)
 		rootMux.Handle("GET /v1/projects/{project}/trajectories/{trace}/events", handler)
@@ -649,4 +635,25 @@ func (h *HTTPServer) handleAppHTML(w http.ResponseWriter, _ *http.Request, name 
 			"connect-src 'self'; frame-ancestors 'self'")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(content) // #nosec -- trusted internal app HTML served with strict CSP headers
+}
+
+// handleRetiredTrajectoryAppend authenticates and refuses the retired write
+// route without reading its body. Gateway decoding otherwise precedes service
+// authorization and can buffer arbitrarily expensive attacker-controlled input.
+func (h *HTTPServer) handleRetiredTrajectoryAppend(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if h.auth == nil || r.Header.Get("Authorization") == "" {
+		http.Error(w, "bearer token required", http.StatusUnauthorized)
+		return
+	}
+	if _, err := h.auth.AuthenticateHTTP(r.Context(), r.Header.Get("Authorization")); err != nil {
+		code := http.StatusUnauthorized
+		if status.Code(err) == codes.InvalidArgument {
+			code = http.StatusBadRequest
+		}
+		http.Error(w, status.Convert(err).Message(), code)
+		return
+	}
+	// The same result for every project; this route discloses no existence or binding.
+	http.Error(w, "trajectory archive is read-only", http.StatusForbidden)
 }

@@ -12,12 +12,16 @@ Each event is assigned a sequence in the storage transaction. The event schema
 is Loom native v1: `{type, seq, time, data}`. IDs and root/parent links are
 derived from Loom's persisted session rows and authenticated owner, not
 supplied by a trace exporter. The runtime UUID is generated once per archive database and shared by replicas;
-producer record keys deduplicate identical retries and reject conflicting reuse.
+the store's stable-key API deduplicates identical retries and rejects conflicting reuse.
+The native recorder currently generates a fresh record key per event and does
+not retry writes, so store idempotency is not end-to-end producer deduplication.
 Each immutable stream represents a session
 incarnation; reopening a session continues its stream. Child sessions are
 independent streams under the root (with empty ancestor streams if necessary).
 
 The retained trajectory tables are independent of the crash-recovery WAL.
+On SQLite they share the same database connection/file as the recovery tables;
+they are separate tables with an independent retention lifetime.
 Recovery-event pruning does not remove trajectory records. Reading never
 executes tools, resumes a session, or calls a model.
 
@@ -32,6 +36,10 @@ executes tools, resumes a session, or calls a model.
 | context/fold | applied in-loop context summary and estimated tokens |
 | turn/end | completed, failed, cancelled or parked; final content and usage when returned |
 | capture/omitted | oversized or unserializable event marker with correlation IDs |
+
+Crash-resume creates a fresh capture invocation (`turnId`) with mode
+`crash-resume` and no `turn` ordinal: the original index may be unavailable.
+It does not pretend to continue the interrupted invocation ID.
 
 Provider retries (including streaming retries) receive separate attempt IDs.
 Concurrent tool pairs correlate by unique dispatch ID, not timing or name.
@@ -56,9 +64,16 @@ read access and scopes recording. No external harness, SDK, trace shipper,
 or separate capture credential is needed. With capture disabled, existing
 archive reads still function if bindings are configured.
 
+Invalid project/bindings configuration remains a startup error: capture and
+archive access fail closed rather than silently dropping isolation requirements.
+Validate these environment values before deployment; archive/capture can be
+disabled by removing their opt-in variables together.
+
 The read-only gRPC/HTTP trajectory service exposes list roots, list sessions
 under a root, get stream metadata, and paginated event reads. The retired
-append endpoint rejects all writes; only the in-process recorder writes.
+append endpoint authenticates and rejects all writes without reading the HTTP
+request body; only the in-process recorder writes. Direct server lifecycle
+creation and reload inherit the configured recorder even without a registry.
 The IDE's Trajectories view uses the server connection and bearer, selects a
 project, displays root and child sessions, and provides event input/output,
 timing, summary, and raw inspectors.

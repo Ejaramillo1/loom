@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,6 +13,7 @@ import (
 
 // SQLTrajectoryStore uses shared SQL semantics; Postgres additionally sets the
 // RLS principal for every transaction. It never touches recovery log tables.
+// Both drivers accept the explicit $N bind parameters below; SQL is never rewritten.
 type SQLTrajectoryStore struct {
 	db       *sql.DB
 	postgres bool
@@ -21,22 +21,6 @@ type SQLTrajectoryStore struct {
 
 func NewSQLTrajectoryStore(db *sql.DB, postgres bool) *SQLTrajectoryStore {
 	return &SQLTrajectoryStore{db: db, postgres: postgres}
-}
-func (s *SQLTrajectoryStore) q(q string) string {
-	if !s.postgres {
-		return q
-	}
-	var b strings.Builder
-	n := 0
-	for _, r := range q {
-		if r == '?' {
-			n++
-			fmt.Fprintf(&b, "$%d", n)
-		} else {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
 }
 func (s *SQLTrajectoryStore) tx(ctx context.Context, owner string, f func(*sql.Tx) error) error {
 	if owner == "" {
@@ -70,11 +54,11 @@ func scanMeta(r scanner) (m TrajectoryMetadata, e error) {
 	return
 }
 func (s *SQLTrajectoryStore) get(ctx context.Context, t *sql.Tx, owner, p, id string, lock bool) (TrajectoryMetadata, error) {
-	q := "SELECT " + metaCols + " FROM trajectory_streams WHERE owner_id=? AND project=? AND trace_id=?"
+	q := "SELECT " + metaCols + " FROM trajectory_streams WHERE owner_id=$1 AND project=$2 AND trace_id=$3"
 	if lock && s.postgres {
 		q += " FOR UPDATE"
 	}
-	return scanMeta(t.QueryRowContext(ctx, s.q(q), owner, p, id))
+	return scanMeta(t.QueryRowContext(ctx, q, owner, p, id))
 }
 
 // Record assigns sequence numbers inside the same transaction as the insert.
@@ -116,7 +100,7 @@ func (s *SQLTrajectoryStore) RecordEvent(ctx context.Context, owner, project, se
 		}
 		var prevSeq int64
 		var prevRaw string
-		e = t.QueryRowContext(ctx, s.q("SELECT source_seq,event_json FROM trajectory_events WHERE owner_id=? AND project=? AND trace_id=? AND record_key=?"), owner, project, m.TraceID, key).Scan(&prevSeq, &prevRaw)
+		e = t.QueryRowContext(ctx, "SELECT source_seq,event_json FROM trajectory_events WHERE owner_id=$1 AND project=$2 AND trace_id=$3 AND record_key=$4", owner, project, m.TraceID, key).Scan(&prevSeq, &prevRaw)
 		duplicate := e == nil
 		if e != nil && !errors.Is(e, sql.ErrNoRows) {
 			return e
@@ -143,11 +127,11 @@ func (s *SQLTrajectoryStore) RecordEvent(ctx context.Context, owner, project, se
 			}
 			return nil
 		}
-		_, e = t.ExecContext(ctx, s.q("INSERT INTO trajectory_events(owner_id,project,trace_id,source_seq,record_key,event_type,occurred_at_ms,event_json,content_hash,recorded_at) VALUES(?,?,?,?,?,?,?,?,?,?)"), owner, project, m.TraceID, m.NextSeq, key, kind, occurred.UnixMilli(), string(raw), digest(string(raw)), now)
+		_, e = t.ExecContext(ctx, "INSERT INTO trajectory_events(owner_id,project,trace_id,source_seq,record_key,event_type,occurred_at_ms,event_json,content_hash,recorded_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)", owner, project, m.TraceID, m.NextSeq, key, kind, occurred.UnixMilli(), string(raw), digest(string(raw)), now)
 		if e != nil {
 			return e
 		}
-		_, e = t.ExecContext(ctx, s.q("UPDATE trajectory_streams SET next_seq=?,updated_at=? WHERE owner_id=? AND project=? AND trace_id=?"), m.NextSeq+1, now, owner, project, m.TraceID)
+		_, e = t.ExecContext(ctx, "UPDATE trajectory_streams SET next_seq=$1,updated_at=$2 WHERE owner_id=$3 AND project=$4 AND trace_id=$5", m.NextSeq+1, now, owner, project, m.TraceID)
 		return e
 	})
 }
@@ -163,7 +147,7 @@ func (s *SQLTrajectoryStore) runtimeInstance(ctx context.Context, t *sql.Tx) (st
 	if !errors.Is(e, sql.ErrNoRows) {
 		return "", e
 	}
-	if _, e = t.ExecContext(ctx, s.q("INSERT INTO trajectory_runtime(singleton,instance_id) VALUES(1,?) ON CONFLICT(singleton) DO NOTHING"), uuid.NewString()); e != nil {
+	if _, e = t.ExecContext(ctx, "INSERT INTO trajectory_runtime(singleton,instance_id) VALUES(1,$1) ON CONFLICT(singleton) DO NOTHING", uuid.NewString()); e != nil {
 		return "", e
 	}
 	e = t.QueryRowContext(ctx, "SELECT instance_id FROM trajectory_runtime WHERE singleton=1").Scan(&id)
@@ -195,11 +179,11 @@ func (s *SQLTrajectoryStore) ensureNativeStream(ctx context.Context, t *sql.Tx, 
 	}
 	seen[session] = true
 	var parent, epoch string
-	q := "SELECT COALESCE(parent_session_id,''),COALESCE(CAST(NULLIF(incarnation,0) AS TEXT),CAST(created_at AS TEXT)) FROM sessions WHERE id=? AND user_id=?"
+	q := "SELECT COALESCE(parent_session_id,''),COALESCE(CAST(NULLIF(incarnation,0) AS TEXT),CAST(created_at AS TEXT)) FROM sessions WHERE id=$1 AND user_id=$2"
 	if s.postgres {
-		q = "SELECT COALESCE(parent_session_id,''),CAST(EXTRACT(EPOCH FROM created_at) AS TEXT) FROM sessions WHERE id=? AND user_id=? AND deleted_at IS NULL"
+		q = "SELECT COALESCE(parent_session_id,''),CAST(EXTRACT(EPOCH FROM created_at) AS TEXT) FROM sessions WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL"
 	}
-	e := t.QueryRowContext(ctx, s.q(q), session, owner).Scan(&parent, &epoch)
+	e := t.QueryRowContext(ctx, q, session, owner).Scan(&parent, &epoch)
 	if errors.Is(e, sql.ErrNoRows) {
 		return m, ErrTrajectoryDenied
 	}
@@ -238,7 +222,7 @@ func (s *SQLTrajectoryStore) ensureNativeStream(ctx context.Context, t *sql.Tx, 
 	}
 	header, _ := json.Marshal(map[string]any{"id": source, "version": 1, "sessionId": session, "origin": "loom"})
 	m.HeaderJSON = string(header)
-	_, e = t.ExecContext(ctx, s.q("INSERT INTO trajectory_streams(owner_id,"+metaCols+") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"), owner, m.Project, m.TraceID, m.SourceInstanceID, m.SourceSessionID, m.RootSourceSessionID, m.ParentSourceSessionID, m.SourceFormatVersion, m.SchemaVersion, m.HeaderJSON, 0, m.LoomSessionID, m.RootTraceID, 0, now, now)
+	_, e = t.ExecContext(ctx, "INSERT INTO trajectory_streams(owner_id,"+metaCols+") VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)", owner, m.Project, m.TraceID, m.SourceInstanceID, m.SourceSessionID, m.RootSourceSessionID, m.ParentSourceSessionID, m.SourceFormatVersion, m.SchemaVersion, m.HeaderJSON, 0, m.LoomSessionID, m.RootTraceID, 0, now, now)
 	return m, e
 }
 
@@ -278,7 +262,7 @@ func (s *SQLTrajectoryStore) ReadPage(ctx context.Context, owner, p, id, cursor 
 		}
 		out.Events = []TrajectoryEvent{}
 		size := 0
-		rows, e := t.QueryContext(ctx, s.q("SELECT source_seq,event_type,occurred_at_ms,event_json,content_hash,recorded_at FROM trajectory_events WHERE owner_id=? AND project=? AND trace_id=? AND source_seq>? AND source_seq<=? ORDER BY source_seq LIMIT ?"), owner, p, id, last, out.SnapshotHighWatermark, TrajectoryLimit(limit))
+		rows, e := t.QueryContext(ctx, "SELECT source_seq,event_type,occurred_at_ms,event_json,content_hash,recorded_at FROM trajectory_events WHERE owner_id=$1 AND project=$2 AND trace_id=$3 AND source_seq>$4 AND source_seq<=$5 ORDER BY source_seq LIMIT $6", owner, p, id, last, out.SnapshotHighWatermark, TrajectoryLimit(limit))
 		if e != nil {
 			return e
 		}
@@ -325,18 +309,21 @@ func (s *SQLTrajectoryStore) List(ctx context.Context, owner, p, root, cursor st
 		}
 	}
 	err = s.tx(ctx, owner, func(t *sql.Tx) error {
-		q := "SELECT " + metaCols + " FROM trajectory_streams WHERE owner_id=? AND project=?"
+		q := "SELECT " + metaCols + " FROM trajectory_streams WHERE owner_id=$1 AND project=$2"
 		args := []any{owner, p}
 		if root == "" {
 			q += " AND trace_id=root_trace_id"
 		} else {
-			q += " AND root_trace_id=?"
+			q += " AND root_trace_id=$3"
 			args = append(args, root)
 		}
-		q += " AND (created_at>? OR (created_at=? AND trace_id>?)) ORDER BY created_at,trace_id LIMIT ?"
+		// Bind positions follow the optional root parameter. No SQL-text rewriting:
+		// quoted question marks and PostgreSQL JSON operators stay untouched.
+		first := len(args) + 1
+		q += fmt.Sprintf(" AND (created_at>$%d OR (created_at=$%d AND trace_id>$%d)) ORDER BY created_at,trace_id LIMIT $%d", first, first+1, first+2, first+3)
 		n := TrajectoryLimit(limit)
 		args = append(args, at, at, id, n+1)
-		rows, e := t.QueryContext(ctx, s.q(q), args...)
+		rows, e := t.QueryContext(ctx, q, args...)
 		if e != nil {
 			return e
 		}

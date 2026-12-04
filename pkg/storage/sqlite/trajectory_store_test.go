@@ -85,3 +85,53 @@ func TestTrajectoryArchive(t *testing.T) {
 	_, err = eventlog.NewSQLTrajectoryStore(db2, false).Get(ctx, "bob", "loom", root.TraceID)
 	require.ErrorIs(t, err, eventlog.ErrTrajectoryNotFound)
 }
+
+// Explicit numbered binds must preserve both root and child seek pagination.
+func TestTrajectoryNumberedBindingsPagination(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "bindings.db"))
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	schema, err := os.ReadFile("migrations/000018_trajectories.up.sql")
+	require.NoError(t, err)
+	_, err = db.Exec(string(schema) + `CREATE TABLE sessions(id TEXT PRIMARY KEY,user_id TEXT,parent_session_id TEXT,incarnation INTEGER,created_at INTEGER);
+ INSERT INTO sessions VALUES('r1','alice',NULL,1,1),('r2','alice',NULL,2,2),('c1','alice','r1',3,3),('c2','alice','r1',4,4);`)
+	require.NoError(t, err)
+	s := eventlog.NewSQLTrajectoryStore(db, false)
+	for _, id := range []string{"r1", "r2", "c1", "c2"} {
+		require.NoError(t, s.Record(ctx, "alice", "loom", id, "turn/start", map[string]any{"literal": "why? $7"}))
+	}
+	roots, err := s.List(ctx, "alice", "loom", "", "", 1)
+	require.NoError(t, err)
+	require.Len(t, roots.Trajectories, 1)
+	require.True(t, roots.HasMore)
+	next, err := s.List(ctx, "alice", "loom", "", roots.NextCursor, 1)
+	require.NoError(t, err)
+	require.Len(t, next.Trajectories, 1)
+	require.False(t, next.HasMore)
+	require.NotEqual(t, roots.Trajectories[0].TraceID, next.Trajectories[0].TraceID)
+	all, err := s.List(ctx, "alice", "loom", "", "", 100)
+	require.NoError(t, err)
+	root := ""
+	for _, m := range all.Trajectories {
+		if m.LoomSessionID == "r1" {
+			root = m.TraceID
+		}
+	}
+	require.NotEmpty(t, root)
+	seen := map[string]bool{}
+	cursor := ""
+	for i := 0; i < 3; i++ {
+		page, e := s.List(ctx, "alice", "loom", root, cursor, 1)
+		require.NoError(t, e)
+		require.Len(t, page.Trajectories, 1)
+		id := page.Trajectories[0].TraceID
+		require.False(t, seen[id])
+		seen[id] = true
+		cursor = page.NextCursor
+		require.Equal(t, i < 2, page.HasMore)
+	}
+	page, err := s.ReadPage(ctx, "alice", "loom", root, "", 1)
+	require.NoError(t, err)
+	require.Contains(t, page.Events[0].EventJSON, "why? $7")
+}

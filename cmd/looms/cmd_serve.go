@@ -2833,6 +2833,7 @@ func runServe(cmd *cobra.Command, args []string) {
 		grpcServer = grpc.NewServer(serverOpts...)
 	}
 	loomService := server.NewMultiAgentServer(agents, store)
+	loomService.SetTrajectoryRecorder(trajectoryRecorder)
 	for guid, cfg := range staticAgentConfigs {
 		loomService.SetAgentConfig(guid, cfg)
 	}
