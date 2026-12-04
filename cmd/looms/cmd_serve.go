@@ -4068,6 +4068,10 @@ func runServe(cmd *cobra.Command, args []string) {
 		if trajectoryService != nil {
 			httpSrv.EnableTrajectories()
 		}
+		// The SSE weave stream reaches the service directly and bypasses the
+		// gRPC interceptor chain, so give it the same authenticator (nil when
+		// auth is disabled keeps the legacy behavior).
+		httpSrv.SetAuthenticator(trajectoryAuth)
 
 		// Wire UI apps to HTTP endpoint for browser access
 		if uiRegistry != nil && uiRegistry.Count() > 0 {
