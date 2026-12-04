@@ -91,8 +91,8 @@ func TrajectoryLimit(n int) int {
 	if n <= 0 {
 		return 50
 	}
-	if n > 100 {
-		return 100
+	if n > MaxTrajectoryEvents {
+		return MaxTrajectoryEvents
 	}
 	return n
 }
