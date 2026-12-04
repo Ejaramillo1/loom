@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"github.com/teradata-labs/loom/internal/sqlitedriver"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -208,20 +207,11 @@ func TestFeedLedger_EvidenceACLAndAudit(t *testing.T) {
 	_, err = ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{Event: ev4, IdempotencyKey: "k4"})
 	require.ErrorIs(t, err, feed.ErrValidation)
 
-	// Audit: register_evidence (ok) + append k1 (ok) = 2 ok entries.
-	var okCount int
-	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM feed_audit WHERE outcome = 'ok' AND operation IN ('register_evidence','append')`).Scan(&okCount))
-	require.Equal(t, 2, okCount)
-
-	// A same-key, different-content retry is a conflict and is audited.
+	// A same-key, different-content retry is a conflict.
 	changed := newFeedEvent("proj-a", "post")
 	changed.Payload, _ = structpb.NewStruct(map[string]any{"note": "changed"})
 	_, err = ledger.Append(ctx, principal, &loomv1.AppendFeedRequest{Event: changed, IdempotencyKey: "k1"})
 	require.ErrorIs(t, err, feed.ErrConflict)
-
-	var conflictCount int
-	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM feed_audit WHERE outcome = 'conflict'`).Scan(&conflictCount))
-	require.Equal(t, 1, conflictCount)
 }
 
 func TestFeedLedger_RegisterEvidenceRequiresAppendRight(t *testing.T) {
@@ -247,11 +237,6 @@ func TestFeedLedger_RegisterEvidenceRequiresAppendRight(t *testing.T) {
 	var n int
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM feed_evidence`).Scan(&n))
 	require.Equal(t, 0, n)
-
-	// Denials are audited.
-	var denied int
-	require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM feed_audit WHERE operation = 'register_evidence' AND outcome = 'denied'`).Scan(&denied))
-	require.Equal(t, 2, denied)
 
 	// The owner still can.
 	require.NoError(t, ledger.RegisterEvidence(ctx, "hilo", feed.Evidence{
@@ -750,15 +735,9 @@ func TestFeedLedger_CursorScopeTamperingAndRestart(t *testing.T) {
 	require.NoError(t, err)
 	_, err = ledger.Read(ctx, "alice", &loomv1.ReadFeedRequest{Project: "a", Cursor: p.NextCursor})
 	require.ErrorIs(t, err, feed.ErrInvalidCursor)
-	var count int
-	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM feed_audit WHERE request_id=? AND operation='read'", p.RequestId).Scan(&count))
-	require.Equal(t, 1, count)
-	var invalid int
-	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM feed_audit WHERE error_code='invalid_cursor'").Scan(&invalid))
-	require.GreaterOrEqual(t, invalid, 4)
 }
 
-func TestFeedLedger_AuditStorageFailureNotValidation(t *testing.T) {
+func TestFeedLedger_EvidenceStorageFailureNotValidation(t *testing.T) {
 	db := productionFeedDB(t)
 	ctx := context.Background()
 	ledger := feed.NewLedger(NewFeedStore(db))
@@ -770,10 +749,6 @@ func TestFeedLedger_AuditStorageFailureNotValidation(t *testing.T) {
 	_, err = ledger.Append(ctx, "alice", &loomv1.AppendFeedRequest{Event: e, IdempotencyKey: "key"})
 	require.Error(t, err)
 	require.NotErrorIs(t, err, feed.ErrValidation)
-	var code, id string
-	require.NoError(t, db.QueryRow("SELECT error_code,request_id FROM feed_audit WHERE operation='append'").Scan(&code, &id))
-	require.Equal(t, "internal", code)
-	require.True(t, strings.HasPrefix(id, "req_"))
 }
 
 func TestFeedUpgrade_MultipleLegacyManagersQuarantined(t *testing.T) {

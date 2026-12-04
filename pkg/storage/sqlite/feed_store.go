@@ -18,7 +18,6 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"fmt"
 	"google.golang.org/protobuf/encoding/protojson"
 	"time"
@@ -336,33 +335,6 @@ func validateEvidenceRefs(ctx context.Context, q feedQueryer, project string, re
 		}
 	}
 	return nil
-}
-
-func (s *FeedStore) RecordAudit(ctx context.Context, principal, project, operation, eventID, outcome, errorCode string) error {
-	auditID, err := newAuditID()
-	if err != nil {
-		return err
-	}
-	err = retryFeedWrite(ctx, func() error {
-		_, err := s.db.ExecContext(ctx, `
-		INSERT INTO feed_audit (audit_id, operation, principal, project, event_id, outcome, error_code, request_id, recorded_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))`,
-			auditID, operation, principal, project, eventID, outcome, errorCode, feed.RequestID(ctx),
-		)
-		return err
-	})
-	if err != nil {
-		return fmt.Errorf("record audit: %w", err)
-	}
-	return nil
-}
-
-func newAuditID() (string, error) {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("generate audit id: %w", err)
-	}
-	return "aud_" + hex.EncodeToString(b[:]), nil
 }
 
 func (s *FeedStore) GrantProjectAccess(ctx context.Context, principal, project, target string, canRead, canAppend bool) error {

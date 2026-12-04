@@ -116,10 +116,6 @@ type Store interface {
 	// in the same project and that its sha256 matches.
 	ValidateEvidenceRefs(ctx context.Context, project string, refs []*loomv1.EvidenceRef) error
 
-	// RecordAudit appends one operation-log entry (best-effort; never fails
-	// the operation it describes).
-	RecordAudit(ctx context.Context, principal, project, operation, eventID, outcome, errorCode string) error
-
 	// GrantProjectAccess atomically checks manager rights or creates a new project.
 	GrantProjectAccess(ctx context.Context, principal, project, target string, canRead, canAppend bool) error
 
@@ -173,8 +169,22 @@ func (l *Ledger) Audit(ctx context.Context, principal, project, operation, event
 	default:
 		outcome, code = "error", "internal"
 	}
-	if auditErr := l.store.RecordAudit(WithRequestID(ctx), principal, project, operation, eventID, outcome, code); auditErr != nil {
-		slog.Error("feed audit write failed", "operation", operation, "request_id", RequestID(ctx), "error", auditErr)
+	// Reuse the existing structured-logging/observability path instead of a
+	// bespoke audit table. task_history already provides durable task-scoped
+	// audit; operational audit belongs in the log stream with the request id.
+	attrs := []any{
+		"operation", operation,
+		"project", project,
+		"principal", principal,
+		"event_id", eventID,
+		"outcome", outcome,
+		"error_code", code,
+		"request_id", RequestID(ctx),
+	}
+	if outcome == "ok" {
+		slog.Debug("feed operation", attrs...)
+	} else {
+		slog.Warn("feed operation denied or failed", attrs...)
 	}
 }
 

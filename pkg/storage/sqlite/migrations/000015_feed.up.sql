@@ -43,16 +43,3 @@ CREATE TABLE feed_evidence (
     content     TEXT NOT NULL,
     PRIMARY KEY (evidence_id, version)
 );
-
--- feed_audit: the append-only operation log for the feed — who did what,
--- when, and with what outcome. Never pruned.
-CREATE TABLE feed_audit (
-    audit_id    TEXT NOT NULL PRIMARY KEY,
-    operation   TEXT NOT NULL,
-    principal   TEXT NOT NULL,
-    project     TEXT NOT NULL,
-    event_id    TEXT NOT NULL DEFAULT '',
-    outcome     TEXT NOT NULL,
-    error_code  TEXT NOT NULL DEFAULT '',
-    recorded_at TEXT NOT NULL
-);

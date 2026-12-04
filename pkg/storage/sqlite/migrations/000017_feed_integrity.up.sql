@@ -28,4 +28,3 @@ CREATE TABLE feed_evidence (
 );
 INSERT INTO feed_evidence SELECT * FROM feed_evidence_legacy;
 DROP TABLE feed_evidence_legacy;
-ALTER TABLE feed_audit ADD COLUMN request_id TEXT NOT NULL DEFAULT '';

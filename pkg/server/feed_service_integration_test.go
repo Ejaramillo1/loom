@@ -134,11 +134,6 @@ func TestFeedHTTPAuthenticatedTLSRestart(t *testing.T) {
 	require.Equal(t, first.Receipt.EventID, read.Events[0].EventID)
 	require.Equal(t, "user-123", read.Events[0].Author)
 	require.NotEmpty(t, read.NextCursor)
-	var auditCount int
-	require.NoError(t, f.db.QueryRow("SELECT COUNT(*) FROM feed_audit WHERE request_id=? AND operation='read'", read.RequestID).Scan(&auditCount))
-	require.Equal(t, 1, auditCount)
-	require.NoError(t, f.db.QueryRow("SELECT COUNT(*) FROM feed_audit WHERE error_code='unauthenticated'").Scan(&auditCount))
-	require.Equal(t, 1, auditCount)
 	f.close()
 	closed = true
 	// Same database, fresh gRPC and HTTP servers, new TLS certificate.
