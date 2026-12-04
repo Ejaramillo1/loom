@@ -6,11 +6,14 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"google.golang.org/protobuf/encoding/protojson"
 	"html"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -62,12 +65,13 @@ type AppHTMLProvider interface {
 
 // HTTPServer wraps gRPC server with HTTP/REST+SSE endpoints
 type HTTPServer struct {
-	grpcServer      *MultiAgentServer
-	httpServer      *http.Server
-	logger          *zap.Logger
-	grpcAddr        string
-	corsConfig      CORSConfig
-	appHTMLProvider AppHTMLProvider
+	grpcServer          *MultiAgentServer
+	httpServer          *http.Server
+	logger              *zap.Logger
+	grpcAddr            string
+	corsConfig          CORSConfig
+	appHTMLProvider     AppHTMLProvider
+	trajectoriesEnabled bool
 }
 
 // NewHTTPServer creates an HTTP server that proxies to gRPC
@@ -101,6 +105,9 @@ func (h *HTTPServer) SetAppHTMLProvider(p AppHTMLProvider) {
 	h.appHTMLProvider = p
 }
 
+// EnableTrajectories must be called before Start.
+func (h *HTTPServer) EnableTrajectories() { h.trajectoriesEnabled = true }
+
 // Start starts the HTTP server
 func (h *HTTPServer) Start(ctx context.Context) error {
 	// Create gRPC-gateway mux
@@ -117,6 +124,34 @@ func (h *HTTPServer) Start(ctx context.Context) error {
 
 	// Create root mux with custom handlers
 	rootMux := http.NewServeMux()
+	if h.trajectoriesEnabled {
+		trajectoryMux := runtime.NewServeMux(runtime.WithMarshalerOption(runtime.MIMEWildcard, &runtime.JSONPb{MarshalOptions: protojson.MarshalOptions{EmitUnpopulated: true}}))
+		trajectoryOpts := append(opts, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(16<<20), grpc.MaxCallSendMsgSize(16<<20)))
+		if err := loomv1.RegisterTrajectoryServiceHandlerFromEndpoint(ctx, trajectoryMux, h.grpcAddr, trajectoryOpts); err != nil {
+			return fmt.Errorf("register trajectory gateway: %w", err)
+		}
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			if r.Method == http.MethodPost {
+				body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<20))
+				if err != nil {
+					var tooLarge *http.MaxBytesError
+					if errors.As(err, &tooLarge) {
+						http.Error(w, "trajectory body too large", 413)
+					} else {
+						http.Error(w, "invalid trajectory body", 400)
+					}
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+			}
+			trajectoryMux.ServeHTTP(w, r)
+		})
+		rootMux.Handle("POST /v1/projects/{project}/trajectories:append", handler)
+		rootMux.Handle("GET /v1/projects/{project}/trajectories", handler)
+		rootMux.Handle("GET /v1/projects/{project}/trajectories/{trace}", handler)
+		rootMux.Handle("GET /v1/projects/{project}/trajectories/{trace}/events", handler)
+	}
 
 	// Health check
 	rootMux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {

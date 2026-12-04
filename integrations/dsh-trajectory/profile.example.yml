@@ -1,0 +1,11 @@
+# Mount only in the chosen DSH profile. Disabled until verified.
+enabled: false
+profile_path: null
+persistence_root: null
+workspace_root: null
+project: loom
+gateway_url: http://127.0.0.1:9090
+token_env: LOOM_TRAJECTORY_TOKEN
+source_instance_id: null
+historical_session_ids: []
+retention: null

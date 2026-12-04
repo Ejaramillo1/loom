@@ -2771,11 +2771,13 @@ func runServe(cmd *cobra.Command, args []string) {
 	// When auth is disabled, only the legacy interceptor runs (unchanged behavior).
 	unaryInterceptors := make([]grpc.UnaryServerInterceptor, 0, 2)
 	streamInterceptors := make([]grpc.StreamServerInterceptor, 0, 2)
+	var trajectoryAuth *server.Authenticator
 	if config.Server.Auth.Enabled {
 		authr, err := server.NewAuthenticator(context.Background(), buildServerAuthConfig(config, logger))
 		if err != nil {
 			logger.Fatal("failed to initialize Supabase-JWT authenticator", zap.Error(err))
 		}
+		trajectoryAuth = authr
 		unaryInterceptors = append(unaryInterceptors, authr.UnaryServerInterceptor())
 		streamInterceptors = append(streamInterceptors, authr.StreamServerInterceptor())
 		logger.Info("Supabase-JWT authentication enabled",
@@ -2787,11 +2789,27 @@ func runServe(cmd *cobra.Command, args []string) {
 	unaryInterceptors = append(unaryInterceptors, server.UserIDUnaryInterceptor(userIDCfg))
 	streamInterceptors = append(streamInterceptors, server.UserIDStreamInterceptor(userIDCfg))
 
+	var trajectoryService *server.TrajectoryService
+	if bindings := os.Getenv("LOOM_TRAJECTORY_PROJECT_BINDINGS"); bindings != "" {
+		provider, ok := storageBackend.(backend.TrajectoryProvider)
+		if !ok || trajectoryAuth == nil {
+			logger.Fatal("trajectory archive requires supported storage and JWT authentication")
+		}
+		var err error
+		trajectoryService, err = server.NewTrajectoryService(provider.TrajectoryStore(), trajectoryAuth, bindings)
+		if err != nil {
+			logger.Fatal("invalid trajectory project bindings", zap.Error(err))
+		}
+	}
+
 	// Create gRPC server with optional TLS and the interceptor chain.
 	var grpcServer *grpc.Server
 	serverOpts := []grpc.ServerOption{
 		grpc.ChainUnaryInterceptor(unaryInterceptors...),
 		grpc.ChainStreamInterceptor(streamInterceptors...),
+	}
+	if trajectoryService != nil {
+		serverOpts = append(serverOpts, grpc.MaxRecvMsgSize(16<<20), grpc.MaxSendMsgSize(16<<20))
 	}
 	if tlsManager != nil {
 		creds := credentials.NewTLS(tlsManager.TLSConfig())
@@ -2810,6 +2828,9 @@ func runServe(cmd *cobra.Command, args []string) {
 	// the explicit single-tenant compatibility mode.
 	loomService.SetEnforceSessionOwnership(config.Server.Auth.Enabled)
 	loomv1.RegisterLoomServiceServer(grpcServer, loomService)
+	if trajectoryService != nil {
+		loomv1.RegisterTrajectoryServiceServer(grpcServer, trajectoryService)
+	}
 
 	// LLM slot scheduler observability/admin surface (enablement and the
 	// registry logger were both installed at startup, before any LLM client
@@ -4031,6 +4052,9 @@ func runServe(cmd *cobra.Command, args []string) {
 		}
 
 		httpSrv = server.NewHTTPServerWithCORS(loomService, httpAddr, addr, logger, corsConfig)
+		if trajectoryService != nil {
+			httpSrv.EnableTrajectories()
+		}
 
 		// Wire UI apps to HTTP endpoint for browser access
 		if uiRegistry != nil && uiRegistry.Count() > 0 {

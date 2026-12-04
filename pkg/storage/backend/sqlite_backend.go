@@ -383,3 +383,7 @@ var _ GraphMemoryProvider = (*SQLiteBackend)(nil)
 var _ TaskStoreProvider = (*SQLiteBackend)(nil)
 var _ CheckpointStoreProvider = (*SQLiteBackend)(nil)
 var _ EventLogProvider = (*SQLiteBackend)(nil)
+
+func (b *SQLiteBackend) TrajectoryStore() eventlog.TrajectoryStore {
+	return eventlog.NewSQLTrajectoryStore(b.eventLogDB, false)
+}
