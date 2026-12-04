@@ -4,6 +4,7 @@ import "google/api/annotations.proto";
 option go_package = "github.com/teradata-labs/loom/gen/go/loom/v1;loomv1";
 
 service TrajectoryService {
+  // Retired external append endpoint; the native archive is read-only.
   rpc AppendTrajectory(AppendTrajectoryRequest) returns (AppendTrajectoryResponse) {
     option (google.api.http) = { post: "/v1/projects/{metadata.project}/trajectories:append" body: "*" };
   }
@@ -20,10 +21,13 @@ service TrajectoryService {
 message TrajectoryMetadata {
   string project = 1;
   string trace_id = 2;
+  // Stable Loom archive runtime UUID, shared across replicas.
   string source_instance_id = 3;
+  // Stable Loom session incarnation identifier; loom_session_id is the public session ID.
   string source_session_id = 4;
   string root_source_session_id = 5;
   optional string parent_source_session_id = 6;
+  // Native Loom trajectory format version (1).
   int32 source_format_version = 7;
   int32 schema_version = 8;
   string header_json = 9;

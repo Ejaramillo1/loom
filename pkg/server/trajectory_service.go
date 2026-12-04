@@ -86,9 +86,6 @@ func trajectoryError(err error) error {
 		return status.Error(codes.Internal, "trajectory operation failed")
 	}
 }
-func inputMeta(m *loomv1.TrajectoryMetadata) eventlog.TrajectoryMetadata {
-	return eventlog.TrajectoryMetadata{Project: m.GetProject(), SourceInstanceID: m.GetSourceInstanceId(), SourceSessionID: m.GetSourceSessionId(), RootSourceSessionID: m.GetRootSourceSessionId(), ParentSourceSessionID: m.GetParentSourceSessionId(), SourceFormatVersion: m.GetSourceFormatVersion(), SchemaVersion: m.GetSchemaVersion(), HeaderJSON: m.GetHeaderJson(), InheritedEventCount: m.GetInheritedEventCount(), LoomSessionID: m.GetLoomSessionId()}
-}
 func outputMeta(m eventlog.TrajectoryMetadata) *loomv1.TrajectoryMetadata {
 	o := &loomv1.TrajectoryMetadata{Project: m.Project, TraceId: m.TraceID, SourceInstanceId: m.SourceInstanceID, SourceSessionId: m.SourceSessionID, RootSourceSessionId: m.RootSourceSessionID, SourceFormatVersion: m.SourceFormatVersion, SchemaVersion: m.SchemaVersion, HeaderJson: m.HeaderJSON, InheritedEventCount: m.InheritedEventCount, RootTraceId: m.RootTraceID, NextSeq: m.NextSeq, CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt}
 	if m.ParentSourceSessionID != "" {
@@ -99,21 +96,13 @@ func outputMeta(m eventlog.TrajectoryMetadata) *loomv1.TrajectoryMetadata {
 	}
 	return o
 }
+
+// The former import endpoint is intentionally disabled. Only Loom writes traces.
 func (s *TrajectoryService) AppendTrajectory(ctx context.Context, r *loomv1.AppendTrajectoryRequest) (*loomv1.AppendTrajectoryResponse, error) {
-	m := inputMeta(r.GetMetadata())
-	owner, e := s.owner(ctx, m.Project)
-	if e != nil {
-		return nil, e
+	if _, err := s.owner(ctx, r.GetMetadata().GetProject()); err != nil {
+		return nil, err
 	}
-	in := eventlog.TrajectoryAppend{Metadata: m}
-	for _, v := range r.GetEvents() {
-		in.Events = append(in.Events, eventlog.TrajectoryEventInput{EventJSON: v.GetEventJson()})
-	}
-	a, e := s.store.AppendBatch(ctx, owner, in)
-	if e != nil {
-		return nil, trajectoryError(e)
-	}
-	return &loomv1.AppendTrajectoryResponse{Metadata: outputMeta(a.Metadata), AcceptedCount: int32(a.AcceptedCount), DeduplicatedCount: int32(a.DeduplicatedCount)}, nil
+	return nil, status.Error(codes.PermissionDenied, "trajectory archive is read-only")
 }
 func (s *TrajectoryService) GetTrajectory(ctx context.Context, r *loomv1.GetTrajectoryRequest) (*loomv1.GetTrajectoryResponse, error) {
 	owner, e := s.owner(ctx, r.GetProject())

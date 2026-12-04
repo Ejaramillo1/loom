@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // SQLTrajectoryStore uses shared SQL semantics; Postgres additionally sets the
@@ -74,119 +76,172 @@ func (s *SQLTrajectoryStore) get(ctx context.Context, t *sql.Tx, owner, p, id st
 	}
 	return scanMeta(t.QueryRowContext(ctx, s.q(q), owner, p, id))
 }
-func (s *SQLTrajectoryStore) AppendBatch(ctx context.Context, owner string, in TrajectoryAppend) (ack TrajectoryAck, err error) {
-	m, events, err := ValidateTrajectory(owner, in)
-	if err != nil {
-		return ack, err
-	}
-	err = s.tx(ctx, owner, func(t *sql.Tx) error {
-		// INSERT is the first write; SQLite takes its writer lock before reading.
-		// Postgres locks the stream row after insert-or-conflict.
-		now := time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z")
-		if s.postgres {
-			if _, e := t.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))", owner, m.Project); e != nil {
-				return e
-			}
-		}
-		if m.LoomSessionID != "" {
-			var one int
-			e := t.QueryRowContext(ctx, s.q("SELECT 1 FROM sessions WHERE id=? AND user_id=?"), m.LoomSessionID, owner).Scan(&one)
-			if errors.Is(e, sql.ErrNoRows) {
-				return ErrTrajectoryDenied
-			}
-			if e != nil {
-				return e
-			}
-		}
-		_, e := t.ExecContext(ctx, s.q("INSERT INTO trajectory_streams(owner_id,"+metaCols+") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(owner_id,project,trace_id) DO NOTHING"), owner, m.Project, m.TraceID, m.SourceInstanceID, m.SourceSessionID, m.RootSourceSessionID, m.ParentSourceSessionID, m.SourceFormatVersion, m.SchemaVersion, m.HeaderJSON, m.InheritedEventCount, m.LoomSessionID, m.RootTraceID, 0, now, now)
-		if e != nil {
-			return e
-		}
-		current, e := s.get(ctx, t, owner, m.Project, m.TraceID, true)
-		if e != nil {
-			return e
-		}
-		if !SameTrajectory(current, m) {
-			return ErrTrajectoryConflict
-		}
-		// Validate known ancestry (including late arriving parents). Serialize ancestry
-		// writes per owner/project on Postgres using a transaction advisory lock.
 
-		rows, e := t.QueryContext(ctx, s.q("SELECT source_session_id,parent_source_session_id,root_source_session_id FROM trajectory_streams WHERE owner_id=? AND project=? AND source_instance_id=?"), owner, m.Project, m.SourceInstanceID)
-		if e != nil {
-			return e
-		}
-		type edge struct{ parent, root string }
-		graph := map[string]edge{}
-		for rows.Next() {
-			var id string
-			var a edge
-			if e = rows.Scan(&id, &a.parent, &a.root); e != nil {
-				rows.Close()
-				return e
-			}
-			graph[id] = a
-		}
-		e = rows.Err()
-		rows.Close()
-		if e != nil {
-			return e
-		}
-		for id, a := range graph {
-			seen := map[string]bool{id: true}
-			for p := a.parent; p != ""; {
-				if seen[p] {
-					return ErrTrajectoryConflict
-				}
-				seen[p] = true
-				v, ok := graph[p]
-				if !ok {
-					break
-				}
-				if v.root != a.root {
-					return ErrTrajectoryConflict
-				}
-				p = v.parent
-			}
-		}
-		for _, ev := range events {
-			if ev.SourceSeq < current.NextSeq {
-				var raw, hash string
-				e = t.QueryRowContext(ctx, s.q("SELECT event_json,content_hash FROM trajectory_events WHERE owner_id=? AND project=? AND trace_id=? AND source_seq=?"), owner, m.Project, m.TraceID, ev.SourceSeq).Scan(&raw, &hash)
-				if e != nil {
-					return e
-				}
-				if raw != ev.EventJSON || hash != ev.ContentHash {
-					return ErrTrajectoryConflict
-				}
-				ack.DeduplicatedCount++
-				continue
-			}
-			if ev.SourceSeq != current.NextSeq {
-				return fmt.Errorf("%w: expected %d", ErrTrajectoryGap, current.NextSeq)
-			}
-			_, e = t.ExecContext(ctx, s.q("INSERT INTO trajectory_events(owner_id,project,trace_id,source_seq,event_type,occurred_at_ms,event_json,content_hash,recorded_at) VALUES(?,?,?,?,?,?,?,?,?)"), owner, m.Project, m.TraceID, ev.SourceSeq, ev.EventType, ev.OccurredAtMS, ev.EventJSON, ev.ContentHash, now)
-			if e != nil {
-				return e
-			}
-			current.NextSeq++
-			ack.AcceptedCount++
-		}
-		if ack.AcceptedCount > 0 {
-			_, e = t.ExecContext(ctx, s.q("UPDATE trajectory_streams SET next_seq=?,updated_at=? WHERE owner_id=? AND project=? AND trace_id=?"), current.NextSeq, now, owner, m.Project, m.TraceID)
-			if e != nil {
-				return e
-			}
-			current.UpdatedAt = now
-		}
-		ack.Metadata = current
-		return nil
-	})
-	if err != nil {
-		return TrajectoryAck{}, err
-	}
-	return
+// Record assigns sequence numbers inside the same transaction as the insert.
+// The caller never supplies trace IDs, owner ancestry or sequence numbers.
+func (s *SQLTrajectoryStore) Record(ctx context.Context, owner, project, session, kind string, data any) error {
+	return s.RecordEvent(ctx, owner, project, session, uuid.NewString(), kind, time.Now().UTC(), data)
 }
+
+// RecordEvent accepts a stable producer key so an ambiguous commit can be
+// retried idempotently. Reusing the key for different content is a conflict.
+func (s *SQLTrajectoryStore) RecordEvent(ctx context.Context, owner, project, session, key, kind string, occurred time.Time, data any) error {
+	if !ValidTrajectoryProject(project) || !validID(session) || !validID(kind) || !validID(key) || occurred.UnixMilli() < 0 || occurred.UnixMilli() > maxSafeInteger {
+		return ErrTrajectoryInvalid
+	}
+	payload, marshalErr := json.Marshal(data)
+	if marshalErr != nil || len(payload) > MaxTrajectoryBytes-1024 {
+		kind, payload = "capture/omitted", omissionPayload(kind, data, marshalErr, len(payload))
+	}
+	return s.tx(ctx, owner, func(t *sql.Tx) error {
+		// Acquire the writer lock before reading on SQLite; serialize concurrent
+		// native events for an owner's project on PostgreSQL.
+		if s.postgres {
+			if _, e := t.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext($1),hashtext($2))", owner, project); e != nil {
+				return e
+			}
+		} else {
+			if _, e := t.ExecContext(ctx, "UPDATE trajectory_streams SET next_seq=next_seq WHERE 1=0"); e != nil {
+				return e
+			}
+		}
+		now := time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z")
+		instance, e := s.runtimeInstance(ctx, t)
+		if e != nil {
+			return e
+		}
+		m, e := s.ensureNativeStream(ctx, t, owner, project, instance, session, now, map[string]bool{})
+		if e != nil {
+			return e
+		}
+		var prevSeq int64
+		var prevRaw string
+		e = t.QueryRowContext(ctx, s.q("SELECT source_seq,event_json FROM trajectory_events WHERE owner_id=? AND project=? AND trace_id=? AND record_key=?"), owner, project, m.TraceID, key).Scan(&prevSeq, &prevRaw)
+		duplicate := e == nil
+		if e != nil && !errors.Is(e, sql.ErrNoRows) {
+			return e
+		}
+		seq := m.NextSeq
+		if duplicate {
+			seq = prevSeq
+		}
+		if seq >= maxSafeInteger {
+			return ErrTrajectoryTooLarge
+		}
+		raw, e := json.Marshal(struct {
+			Type string          `json:"type"`
+			Seq  int64           `json:"seq"`
+			Time int64           `json:"time"`
+			Data json.RawMessage `json:"data"`
+		}{kind, seq, occurred.UnixMilli(), payload})
+		if e != nil {
+			return e
+		}
+		if duplicate {
+			if string(raw) != prevRaw {
+				return ErrTrajectoryConflict
+			}
+			return nil
+		}
+		_, e = t.ExecContext(ctx, s.q("INSERT INTO trajectory_events(owner_id,project,trace_id,source_seq,record_key,event_type,occurred_at_ms,event_json,content_hash,recorded_at) VALUES(?,?,?,?,?,?,?,?,?,?)"), owner, project, m.TraceID, m.NextSeq, key, kind, occurred.UnixMilli(), string(raw), digest(string(raw)), now)
+		if e != nil {
+			return e
+		}
+		_, e = t.ExecContext(ctx, s.q("UPDATE trajectory_streams SET next_seq=?,updated_at=? WHERE owner_id=? AND project=? AND trace_id=?"), m.NextSeq+1, now, owner, project, m.TraceID)
+		return e
+	})
+}
+
+// A database-scoped runtime UUID survives process restarts and is shared by
+// replicas writing to the same archive. It contains no tenant data.
+func (s *SQLTrajectoryStore) runtimeInstance(ctx context.Context, t *sql.Tx) (string, error) {
+	var id string
+	e := t.QueryRowContext(ctx, "SELECT instance_id FROM trajectory_runtime WHERE singleton=1").Scan(&id)
+	if e == nil {
+		return id, nil
+	}
+	if !errors.Is(e, sql.ErrNoRows) {
+		return "", e
+	}
+	if _, e = t.ExecContext(ctx, s.q("INSERT INTO trajectory_runtime(singleton,instance_id) VALUES(1,?) ON CONFLICT(singleton) DO NOTHING"), uuid.NewString()); e != nil {
+		return "", e
+	}
+	e = t.QueryRowContext(ctx, "SELECT instance_id FROM trajectory_runtime WHERE singleton=1").Scan(&id)
+	return id, e
+}
+
+func omissionPayload(kind string, data any, err error, size int) json.RawMessage {
+	d := map[string]any{"originalType": kind, "payloadBytes": size, "reason": "payload exceeds capture limit"}
+	if err != nil {
+		d["reason"] = "payload cannot be serialized"
+	}
+	if fields, ok := data.(map[string]any); ok {
+		for _, key := range []string{"turnId", "callId", "attemptId", "name"} {
+			if value, ok := fields[key].(string); ok && len(value) <= 1024 {
+				d[key] = value
+			}
+		}
+	}
+	raw, _ := json.Marshal(d)
+	return raw
+}
+
+// Derive lineage from the persisted owner-scoped Loom session, not from a
+// caller-supplied header. Create empty ancestor streams when needed.
+func (s *SQLTrajectoryStore) ensureNativeStream(ctx context.Context, t *sql.Tx, owner, project, instance, session, now string, seen map[string]bool) (TrajectoryMetadata, error) {
+	var m TrajectoryMetadata
+	if seen[session] || len(seen) >= 128 {
+		return m, ErrTrajectoryConflict
+	}
+	seen[session] = true
+	var parent, epoch string
+	q := "SELECT COALESCE(parent_session_id,''),COALESCE(CAST(NULLIF(incarnation,0) AS TEXT),CAST(created_at AS TEXT)) FROM sessions WHERE id=? AND user_id=?"
+	if s.postgres {
+		q = "SELECT COALESCE(parent_session_id,''),CAST(EXTRACT(EPOCH FROM created_at) AS TEXT) FROM sessions WHERE id=? AND user_id=? AND deleted_at IS NULL"
+	}
+	e := t.QueryRowContext(ctx, s.q(q), session, owner).Scan(&parent, &epoch)
+	if errors.Is(e, sql.ErrNoRows) {
+		return m, ErrTrajectoryDenied
+	}
+	if e != nil {
+		return m, e
+	}
+	source := digest(session + "\x00" + epoch)
+	id := TraceID(owner, project, instance, source)
+	current, e := s.get(ctx, t, owner, project, id, true)
+	if e == nil {
+		// A changed parent must not silently rewrite a retained graph. A cleared
+		// parent (for example after deletion) retains its previously recorded lineage.
+		if parent != "" {
+			p, err := s.ensureNativeStream(ctx, t, owner, project, instance, parent, now, seen)
+			if err != nil {
+				return m, err
+			}
+			if current.ParentSourceSessionID != p.SourceSessionID || current.RootTraceID != p.RootTraceID {
+				return m, ErrTrajectoryConflict
+			}
+		}
+		return current, nil
+	}
+	if !errors.Is(e, ErrTrajectoryNotFound) {
+		return m, e
+	}
+	m = TrajectoryMetadata{Project: project, TraceID: id, SourceInstanceID: instance, SourceSessionID: source, RootSourceSessionID: source, RootTraceID: id, SourceFormatVersion: 1, SchemaVersion: 1, LoomSessionID: session}
+	if parent != "" {
+		p, e := s.ensureNativeStream(ctx, t, owner, project, instance, parent, now, seen)
+		if e != nil {
+			return m, e
+		}
+		m.ParentSourceSessionID = p.SourceSessionID
+		m.RootSourceSessionID = p.RootSourceSessionID
+		m.RootTraceID = p.RootTraceID
+	}
+	header, _ := json.Marshal(map[string]any{"id": source, "version": 1, "sessionId": session, "origin": "loom"})
+	m.HeaderJSON = string(header)
+	_, e = t.ExecContext(ctx, s.q("INSERT INTO trajectory_streams(owner_id,"+metaCols+") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"), owner, m.Project, m.TraceID, m.SourceInstanceID, m.SourceSessionID, m.RootSourceSessionID, m.ParentSourceSessionID, m.SourceFormatVersion, m.SchemaVersion, m.HeaderJSON, 0, m.LoomSessionID, m.RootTraceID, 0, now, now)
+	return m, e
+}
+
 func (s *SQLTrajectoryStore) Get(ctx context.Context, owner, p, id string) (m TrajectoryMetadata, err error) {
 	if !ValidTrajectoryProject(p) || !ValidTraceID(id) {
 		return m, ErrTrajectoryInvalid

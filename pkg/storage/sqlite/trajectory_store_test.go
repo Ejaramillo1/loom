@@ -3,13 +3,13 @@ package sqlite
 import (
 	"context"
 	"database/sql"
-	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/teradata-labs/loom/pkg/eventlog"
 )
 
@@ -17,82 +17,71 @@ func TestTrajectoryArchive(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "archive.db")
 	db, err := sql.Open("sqlite3", path+"?_busy_timeout=5000&_foreign_keys=on")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer db.Close()
 	schema, err := os.ReadFile("migrations/000016_trajectories.up.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = db.Exec(string(schema)); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	_, err = db.Exec(string(schema) + `
+ CREATE TABLE sessions(id TEXT PRIMARY KEY,user_id TEXT,parent_session_id TEXT,incarnation INTEGER,created_at INTEGER);
+ INSERT INTO sessions VALUES('root','alice',NULL,1,1),('child','alice','root',2,2),('foreign','bob','root',3,3);`)
+	require.NoError(t, err)
 	s := eventlog.NewSQLTrajectoryStore(db, false)
-	metadata := eventlog.TrajectoryMetadata{Project: "loom", SourceInstanceID: "be6de982-17da-40d8-aedc-fc205b97eb8a", SourceSessionID: "root", RootSourceSessionID: "root", SourceFormatVersion: 4, SchemaVersion: 1, HeaderJSON: `{"id":"root","version":4,"createdAt":0,"isSeeded":false}`}
-	ev := func(seq int, data string) eventlog.TrajectoryEventInput {
-		return eventlog.TrajectoryEventInput{EventJSON: fmt.Sprintf(`{"type":"tool/call","seq":%d,"time":1,"data":%s}`, seq, data)}
+	require.ErrorIs(t, s.Record(ctx, "bob", "loom", "foreign", "turn/start", nil), eventlog.ErrTrajectoryDenied)
+	require.ErrorIs(t, s.Record(ctx, "bob", "loom", "root", "turn/start", nil), eventlog.ErrTrajectoryDenied)
+	require.NoError(t, s.Record(ctx, "alice", "loom", "child", "turn/start", map[string]any{"marker": "child"}))
+	roots, err := s.List(ctx, "alice", "loom", "", "", 10)
+	require.NoError(t, err)
+	require.Len(t, roots.Trajectories, 1)
+	root := roots.Trajectories[0]
+	children, err := s.List(ctx, "alice", "loom", root.TraceID, "", 10)
+	require.NoError(t, err)
+	require.Len(t, children.Trajectories, 2)
+	for _, c := range children.Trajectories {
+		if c.LoomSessionID == "child" {
+			require.Equal(t, root.SourceSessionID, c.ParentSourceSessionID)
+		}
 	}
-	appendEvents := func(owner string, events ...eventlog.TrajectoryEventInput) (eventlog.TrajectoryAck, error) {
-		return s.AppendBatch(ctx, owner, eventlog.TrajectoryAppend{Metadata: metadata, Events: events})
-	}
-	a, e := appendEvents("alice", ev(0, `{"arguments":"bad json"}`), ev(1, "null"))
-	if e != nil || a.AcceptedCount != 2 || a.Metadata.NextSeq != 2 {
-		t.Fatalf("append %+v %v", a, e)
-	}
-	id := a.Metadata.TraceID
-	a, e = appendEvents("alice", ev(1, "null"), ev(2, "{}"))
-	if e != nil || a.AcceptedCount != 1 || a.DeduplicatedCount != 1 {
-		t.Fatalf("overlap %+v %v", a, e)
-	}
-	if _, e = appendEvents("alice", ev(2, "true"), ev(3, "{}")); !errors.Is(e, eventlog.ErrTrajectoryConflict) {
-		t.Fatalf("conflict %v", e)
-	}
-	if _, e = appendEvents("alice", ev(4, "{}")); !errors.Is(e, eventlog.ErrTrajectoryGap) {
-		t.Fatalf("gap %v", e)
-	}
+	timestamp := time.Now().UTC()
+	require.NoError(t, s.RecordEvent(ctx, "alice", "loom", "child", "same-key", "tool/call", timestamp, map[string]any{"x": 1}))
+	require.NoError(t, s.RecordEvent(ctx, "alice", "loom", "child", "same-key", "tool/call", timestamp, map[string]any{"x": 1}))
+	require.ErrorIs(t, s.RecordEvent(ctx, "alice", "loom", "child", "same-key", "tool/call", timestamp, map[string]any{"x": 2}), eventlog.ErrTrajectoryConflict)
+	_, err = db.Exec("UPDATE sessions SET parent_session_id='child' WHERE id='root'")
+	require.NoError(t, err)
+	require.ErrorIs(t, s.Record(ctx, "alice", "loom", "root", "turn/start", nil), eventlog.ErrTrajectoryConflict)
+	_, err = db.Exec("UPDATE sessions SET parent_session_id=NULL WHERE id='root'")
+	require.NoError(t, err)
 	var wg sync.WaitGroup
-	for range 4 {
+	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, e := appendEvents("alice", ev(3, "{}")); e != nil {
+			if e := s.Record(ctx, "alice", "loom", "root", "tool/call", map[string]any{"marker": "native"}); e != nil {
 				t.Error(e)
 			}
 		}()
 	}
 	wg.Wait()
-	if _, e = s.Get(ctx, "bob", "loom", id); !errors.Is(e, eventlog.ErrTrajectoryNotFound) {
-		t.Fatal(e)
-	}
-	l, e := s.List(ctx, "bob", "loom", "", "", 10)
-	if e != nil || len(l.Trajectories) != 0 {
-		t.Fatalf("owner isolation %+v %v", l, e)
-	}
-	p, e := s.ReadPage(ctx, "alice", "loom", id, "", 2)
-	if e != nil || len(p.Events) != 2 || !p.HasMore || p.SnapshotHighWatermark != 3 || p.Events[0].EventJSON != ev(0, `{"arguments":"bad json"}`).EventJSON {
-		t.Fatalf("page %+v %v", p, e)
-	}
-	if _, e = s.ReadPage(ctx, "alice", "other", id, p.NextCursor, 2); !errors.Is(e, eventlog.ErrTrajectoryInvalid) {
-		t.Fatal(e)
-	}
-	p, e = s.ReadPage(ctx, "alice", "loom", id, p.NextCursor, 2)
-	if e != nil || len(p.Events) != 2 || p.HasMore {
-		t.Fatalf("page %+v %v", p, e)
-	}
-	cursor := p.NextCursor
-	p, e = s.ReadPage(ctx, "alice", "loom", id, cursor, 2)
-	if e != nil || len(p.Events) != 0 || p.NextCursor != cursor {
-		t.Fatalf("poll %+v %v", p, e)
-	}
-	db.Close()
-	db2, e := sql.Open("sqlite3", path)
-	if e != nil {
-		t.Fatal(e)
-	}
+	require.NoError(t, s.Record(ctx, "alice", "loom", "root", "tool/result", map[string]any{"callId": "id", "invalid": make(chan int)}))
+	page, err := s.ReadPage(ctx, "alice", "loom", root.TraceID, "", 4)
+	require.NoError(t, err)
+	require.Len(t, page.Events, 4)
+	require.True(t, page.HasMore)
+	require.EqualValues(t, 8, page.SnapshotHighWatermark)
+	require.Contains(t, page.Events[0].EventJSON, "native")
+	require.EqualValues(t, 0, page.Events[0].SourceSeq)
+	page, err = s.ReadPage(ctx, "alice", "loom", root.TraceID, page.NextCursor, 10)
+	require.NoError(t, err)
+	require.Len(t, page.Events, 5)
+	require.Equal(t, "capture/omitted", page.Events[4].EventType)
+	require.Contains(t, page.Events[4].EventJSON, "tool/result")
+	require.False(t, page.HasMore)
+	require.NoError(t, db.Close())
+	db2, err := sql.Open("sqlite3", path)
+	require.NoError(t, err)
 	defer db2.Close()
-	m, e := eventlog.NewSQLTrajectoryStore(db2, false).Get(ctx, "alice", "loom", id)
-	if e != nil || m.NextSeq != 4 {
-		t.Fatalf("restart %+v %v", m, e)
-	}
+	archived, err := eventlog.NewSQLTrajectoryStore(db2, false).Get(ctx, "alice", "loom", root.TraceID)
+	require.NoError(t, err)
+	require.EqualValues(t, 9, archived.NextSeq)
+	_, err = eventlog.NewSQLTrajectoryStore(db2, false).Get(ctx, "bob", "loom", root.TraceID)
+	require.ErrorIs(t, err, eventlog.ErrTrajectoryNotFound)
 }

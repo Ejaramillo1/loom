@@ -1705,6 +1705,18 @@ func runServe(cmd *cobra.Command, args []string) {
 		logger.Info("Execution log enabled: agents record write-ahead events for crash resume")
 	}
 
+	// Native trajectory capture is independent of the crash recovery WAL.
+	var trajectoryRecorder *eventlog.NativeRecorder
+	if project := os.Getenv("LOOM_TRAJECTORY_CAPTURE_PROJECT"); project != "" {
+		provider, ok := storageBackend.(backend.TrajectoryProvider)
+		if !ok || !config.Server.Auth.Enabled || config.Server.Auth.Mode == "optional" {
+			logger.Fatal("native trajectory capture requires supported storage and required JWT authentication")
+		}
+		trajectoryRecorder, err = eventlog.NewNativeRecorder(provider.TrajectoryStore(), project, os.Getenv("LOOM_TRAJECTORY_PROJECT_BINDINGS"))
+		if err != nil {
+			logger.Fatal("invalid native trajectory capture configuration", zap.Error(err))
+		}
+	}
 	// Extract graph memory store if available (optional interface)
 	var graphMemoryStore memory.GraphMemoryStore
 	if gmp, ok := storageBackend.(backend.GraphMemoryProvider); ok {
@@ -2279,12 +2291,13 @@ func runServe(cmd *cobra.Command, args []string) {
 		// Governance travels to EVERY agent build path: the registry builds
 		// agents at runtime-create and hot-reload, and an agent rebuilt without
 		// the chain would silently become ungoverned (C-007).
-		PermissionChecker: permissionChecker,
-		AdmissionChain:    admissionChain,
-		RunLuaTool:        luaRT.registryOptions(),
-		LuaScripts:        luaRT.scriptsRegistryOptions(),
-		IdentityResolver:  postgres.UserIDFromContext,
-		EventLogStore:     executionLog,
+		PermissionChecker:  permissionChecker,
+		AdmissionChain:     admissionChain,
+		RunLuaTool:         luaRT.registryOptions(),
+		LuaScripts:         luaRT.scriptsRegistryOptions(),
+		IdentityResolver:   postgres.UserIDFromContext,
+		EventLogStore:      executionLog,
+		TrajectoryRecorder: trajectoryRecorder,
 	})
 	if err != nil {
 		logger.Warn("Failed to create agent registry", zap.Error(err))
@@ -2463,7 +2476,7 @@ func runServe(cmd *cobra.Command, args []string) {
 				// deployment. A nil chain leaves tool execution a pass-through.
 				agentOpts = append(agentOpts, agent.WithAdmissionHooks(admissionChain))
 				agentOpts = append(agentOpts, agent.WithIdentityResolver(postgres.UserIDFromContext))
-				agentOpts = append(agentOpts, agent.WithEventLog(executionLog))
+				agentOpts = append(agentOpts, agent.WithEventLog(executionLog), agent.WithTrajectoryRecorder(trajectoryRecorder))
 
 				// Determine LLM provider for this agent
 				// If agent has specific LLM config, use it; otherwise use server default
@@ -3743,7 +3756,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			// deployment. A nil chain leaves tool execution a pass-through.
 			agentOpts = append(agentOpts, agent.WithAdmissionHooks(admissionChain))
 			agentOpts = append(agentOpts, agent.WithIdentityResolver(postgres.UserIDFromContext))
-			agentOpts = append(agentOpts, agent.WithEventLog(executionLog))
+			agentOpts = append(agentOpts, agent.WithEventLog(executionLog), agent.WithTrajectoryRecorder(trajectoryRecorder))
 
 			// The agent's own llm and role LLMs, resolved exactly as on the
 			// cold-start path. This used to rebuild every reloaded agent on the
