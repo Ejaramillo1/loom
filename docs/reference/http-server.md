@@ -39,7 +39,7 @@ looms serve --http-port 0
 
 ### API Endpoints
 
-LoomService gRPC endpoints are available via HTTP/REST through the grpc-gateway. Only LoomService is registered with the HTTP gateway (other gRPC services like ToolRegistryService are gRPC-only). Example endpoints:
+The HTTP gateway registers LoomService, TaskService and SkillsImportService. ToolRegistryService remains gRPC-only. Example LoomService endpoints:
 
 - `POST /v1/weave` - Execute agent query
 - `POST /v1/sessions` - Create session
@@ -48,7 +48,9 @@ LoomService gRPC endpoints are available via HTTP/REST through the grpc-gateway.
 - `DELETE /v1/sessions/{session_id}` - Delete session
 - `POST /v1/weave:stream` - Stream agent execution (SSE)
 
-This is a subset; LoomService exposes 38 HTTP path patterns via gRPC-gateway. See `/swagger-ui` for the full LoomService API. (The generated OpenAPI spec is built from all annotated protos, so `/swagger-ui` also lists endpoints for services such as TaskService and SkillsImportService that are *not* HTTP-registered and are reachable over gRPC only.)
+TaskService exposes board and task operations, including mutations, through the same gateway. The gateway forwards the HTTP Authorization bearer header as gRPC metadata. Required JWT authentication rejects missing or invalid credentials. With authentication disabled or optional, the HTTP route adds no independent operator check for task writes. Require authentication before exposing task mutations to untrusted clients. The named-operator opt-in described below applies specifically to Skills import.
+
+Consult the service proto for annotated routes and the server configuration for service availability. A generated OpenAPI entry alone does not establish that a service is running.
 
 #### List sessions (`GET /v1/sessions`)
 
@@ -405,6 +407,57 @@ streamWeave('test', '');
 4. **Header Restrictions**: Limit `allowed_headers` to necessary headers
 5. **Method Restrictions**: Only allow methods your API uses
 6. **Regular Updates**: Keep Loom updated for security patches
+
+## Stored HITL response endpoint (authenticated)
+
+`POST /v1/human-requests/{request_id}:respond` writes an answer to a pending,
+non-expired human-in-the-loop request. The handler accesses the store directly
+instead of using the gRPC interceptors, so it implements its own authentication.
+It requires TLS or a loopback connection (including a same-host reverse proxy
+that terminates TLS). Do not expose direct plaintext HTTP to remote callers.
+
+**SQLite (single-tenant).** Disabled by default. Opt in with
+`LOOM_HITL_HTTP_OPERATORS`, a JSON object mapping individually provisioned
+operator names to distinct, randomly generated secrets of at least 32 bytes.
+Each configured operator is authorized for every request in this single-tenant
+store. Do not share credentials, commit them, embed them in browser code, or
+store them in browser local storage. The former shared token is not accepted
+because it cannot identify the human who decided.
+
+```bash
+# Configure named operator credentials on the server first. Use your own token.
+curl --fail-with-body -X POST http://127.0.0.1:8080/v1/human-requests/REQUEST_ID:respond \
+  -H "Authorization: Bearer $OPERATOR_TOKEN" \
+  -H "Content-Type: application/json" \
+  --data '{"status":"approved","response":"approved after review"}'
+```
+
+**PostgreSQL (tenant-scoped).** Requires a working Supabase JWT validator
+(`server.auth.enabled`). The verified subject scopes both the read and
+conditional write using the existing per-user isolation policy. Missing or
+invalid JWTs are rejected even when the gRPC mode is optional. The named
+SQLite operator credentials are not accepted on this backend. With JWT auth
+disabled, HTTP decisions remain disabled on PostgreSQL.
+
+The status must be exactly `approved`, `rejected`, or `responded`. Parked
+turns require `ResumeChat`. A successful conditional write returns 200;
+expired or already decided requests return 409; missing or inaccessible
+requests return 404; missing/invalid credentials return 401; store errors
+return 500 with internal diagnostics logged on the server. The audit field
+`responded_by` records the verified user subject or named operator, not a
+client-provided name. The CLI and HTTP path use the same store outcome
+contract. Only the first decision can win.
+
+The existing tenant scope is not a delegated approval or task-level role
+system; multi-user delegated reviews require an explicit future policy.
+
+**Skills import:** the HTTP gateway exposes write-capable import endpoints
+only when separately enabled with `LOOM_HTTP_SKILLS_IMPORT_ENABLED=1` in a
+single-tenant deployment without gRPC JWT authentication. Configured named
+operators may then use these routes over TLS or loopback; tenant JWTs
+do not grant access to server-global filesystem mutations. This service does
+not expose a ListSkills RPC. The read-only skills listing remains a separate
+workbench backlog item.
 
 ## Related Documentation
 
