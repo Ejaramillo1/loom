@@ -414,40 +414,48 @@ instead of using the gRPC interceptors, so it implements its own authentication.
 It requires TLS or a loopback connection (including a same-host reverse proxy
 that terminates TLS). Do not expose direct plaintext HTTP to remote callers.
 
-**SQLite (single-tenant).** Disabled by default. Opt in by setting
-`LOOM_HITL_HTTP_TOKEN` to a randomly generated secret of at least 32 bytes in
-the server process. Send it as `Authorization: Bearer <secret>`. The bearer is an
-operator credential: anyone possessing it can decide any visible SQLite hold.
-Do not commit it, embed it in browser code, or store it in browser local storage.
+**SQLite (single-tenant).** Disabled by default. Opt in with
+`LOOM_HITL_HTTP_OPERATORS`, a JSON object mapping individually provisioned
+operator names to distinct, randomly generated secrets of at least 32 bytes.
+Each configured operator is authorized for every request in this single-tenant
+store. Do not share credentials, commit them, embed them in browser code, or
+store them in browser local storage. The former shared token is not accepted
+because it cannot identify the human who decided.
 
 ```bash
-# Local-only example; configure the same token on the server process first.
+# Configure named operator credentials on the server first. Use your own token.
 curl --fail-with-body -X POST http://127.0.0.1:8080/v1/human-requests/REQUEST_ID:respond \
-  -H "Authorization: Bearer $LOOM_HITL_HTTP_TOKEN" \
+  -H "Authorization: Bearer $OPERATOR_TOKEN" \
   -H "Content-Type: application/json" \
   --data '{"status":"approved","response":"approved after review"}'
 ```
 
-**PostgreSQL (tenant-scoped).** Requires `server.auth.enabled` with a working
-Supabase JWT validator. The HTTP endpoint accepts the same JWT bearer
-authorization as gRPC, injects the verified subject into the database request
-context, and relies on PostgreSQL RLS to constrain the visible rows to that
-subject. Even if gRPC is configured with optional auth, this endpoint rejects
-missing JWT identities. The `LOOM_HITL_HTTP_TOKEN` operator token is **not**
-accepted on this backend because it does not carry a tenant identity. With
-JWT authentication disabled, the endpoint stays disabled for PostgreSQL.
+**PostgreSQL (tenant-scoped).** Requires a working Supabase JWT validator
+(`server.auth.enabled`). The verified subject scopes both the read and
+conditional write using the existing per-user isolation policy. Missing or
+invalid JWTs are rejected even when the gRPC mode is optional. The named
+SQLite operator credentials are not accepted on this backend. With JWT auth
+disabled, HTTP decisions remain disabled on PostgreSQL.
 
 The status must be exactly `approved`, `rejected`, or `responded`. Parked
-turns require `ResumeChat`; this store-write endpoint cannot resume them.
-Already decided or expired requests return `409 Conflict`. The responder
-reads the row back and checks a unique writer marker so a losing concurrent
-write cannot be misreported as a successful decision. For tenant JWT calls,
-the `responded_by` audit marker includes the verified user subject; for
-SQLite token calls it identifies an HTTP operator operation, not an individual.
+turns require `ResumeChat`. A successful conditional write returns 200;
+expired or already decided requests return 409; missing or inaccessible
+requests return 404; missing/invalid credentials return 401; store errors
+return 500 with internal diagnostics logged on the server. The audit field
+`responded_by` records the verified user subject or named operator, not a
+client-provided name. The CLI and HTTP path use the same store outcome
+contract. Only the first decision can win.
 
-This endpoint does not itself implement task-level approval roles or delegated
-review permissions. A future multi-user approval UI must not infer such rights
-from possession of a tenant JWT alone.
+The existing tenant scope is not a delegated approval or task-level role
+system; multi-user delegated reviews require an explicit future policy.
+
+**Skills import:** the HTTP gateway exposes write-capable import endpoints
+only when separately enabled with `LOOM_HTTP_SKILLS_IMPORT_ENABLED=1` in a
+single-tenant deployment without gRPC JWT authentication. Configured named
+operators may then use these routes over TLS or loopback; tenant JWTs
+do not grant access to server-global filesystem mutations. This service does
+not expose a ListSkills RPC. The read-only skills listing remains a separate
+workbench backlog item.
 
 ## Related Documentation
 
