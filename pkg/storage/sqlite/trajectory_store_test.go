@@ -18,8 +18,8 @@ func TestTrajectoryArchive(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "archive.db")
 	db, err := sql.Open("sqlite3", path+"?_busy_timeout=5000&_foreign_keys=on")
 	require.NoError(t, err)
-	defer db.Close()
-	schema, err := os.ReadFile("migrations/000016_trajectories.up.sql")
+	defer func() { _ = db.Close() }()
+	schema, err := os.ReadFile("migrations/000018_trajectories.up.sql")
 	require.NoError(t, err)
 	_, err = db.Exec(string(schema) + `
  CREATE TABLE sessions(id TEXT PRIMARY KEY,user_id TEXT,parent_session_id TEXT,incarnation INTEGER,created_at INTEGER);
@@ -78,7 +78,7 @@ func TestTrajectoryArchive(t *testing.T) {
 	require.NoError(t, db.Close())
 	db2, err := sql.Open("sqlite3", path)
 	require.NoError(t, err)
-	defer db2.Close()
+	defer func() { _ = db2.Close() }()
 	archived, err := eventlog.NewSQLTrajectoryStore(db2, false).Get(ctx, "alice", "loom", root.TraceID)
 	require.NoError(t, err)
 	require.EqualValues(t, 9, archived.NextSeq)

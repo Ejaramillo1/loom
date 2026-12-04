@@ -46,7 +46,7 @@ func (s *SQLTrajectoryStore) tx(ctx context.Context, owner string, f func(*sql.T
 	if e != nil {
 		return e
 	}
-	defer t.Rollback()
+	defer func() { _ = t.Rollback() }()
 	if s.postgres {
 		if _, e = t.ExecContext(ctx, "SELECT pg_catalog.set_config('app.current_user_id', $1, true)", owner); e != nil {
 			return e
@@ -282,7 +282,7 @@ func (s *SQLTrajectoryStore) ReadPage(ctx context.Context, owner, p, id, cursor 
 		if e != nil {
 			return e
 		}
-		defer rows.Close()
+		defer func() { _ = rows.Close() }()
 		for rows.Next() {
 			var ev TrajectoryEvent
 			if e = rows.Scan(&ev.SourceSeq, &ev.EventType, &ev.OccurredAtMS, &ev.EventJSON, &ev.ContentHash, &ev.RecordedAt); e != nil {
@@ -340,7 +340,7 @@ func (s *SQLTrajectoryStore) List(ctx context.Context, owner, p, root, cursor st
 		if e != nil {
 			return e
 		}
-		defer rows.Close()
+		defer func() { _ = rows.Close() }()
 		out.Trajectories = []TrajectoryMetadata{}
 		for rows.Next() {
 			m, e := scanMeta(rows)

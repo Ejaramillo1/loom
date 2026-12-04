@@ -137,7 +137,7 @@ func (h *HTTPServer) Start(ctx context.Context) error {
 				if err != nil {
 					var tooLarge *http.MaxBytesError
 					if errors.As(err, &tooLarge) {
-						http.Error(w, "trajectory body too large", 413)
+						http.Error(w, "trajectory body too large", http.StatusRequestEntityTooLarge)
 					} else {
 						http.Error(w, "invalid trajectory body", 400)
 					}

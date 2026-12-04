@@ -12,7 +12,7 @@ import (
 
 func TestNativeTrajectoryConversation(t *testing.T) {
 	sessions := newSQLiteSessions(t)
-	schema, err := os.ReadFile("../storage/sqlite/migrations/000016_trajectories.up.sql")
+	schema, err := os.ReadFile("../storage/sqlite/migrations/000018_trajectories.up.sql")
 	require.NoError(t, err)
 	_, err = sessions.db.Exec(string(schema))
 	require.NoError(t, err)
