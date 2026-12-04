@@ -98,7 +98,13 @@ func TestFeedHTTPAuthenticatedTLSRestart(t *testing.T) {
 	require.Equal(t, 200, code, string(body))
 	code, body = feedHTTPCall(t, f, "POST", "/v1/feed:grant-access", alice, `{"project":"q","principal":"user-123","canRead":true,"canAppend":true}`)
 	require.Equal(t, 200, code, string(body))
-	payload := `{"event":{"schemaVersion":1,"payloadVersion":1,"projectId":"p","eventType":"post"},"idempotencyKey":"key-1"}`
+	const digest = "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a" // SHA-256 of {}
+	registration := `{"project":"p","evidenceId":"artifact","version":"1","content":"{}","sha256":"` + digest + `"}`
+	code, body = feedHTTPCall(t, f, "POST", "/v1/feed:register-evidence", bob, registration)
+	require.Equal(t, 403, code, string(body))
+	code, body = feedHTTPCall(t, f, "POST", "/v1/feed:register-evidence", alice, registration)
+	require.Equal(t, 200, code, string(body))
+	payload := `{"event":{"schemaVersion":1,"payloadVersion":1,"projectId":"p","eventType":"post","evidenceRefs":[{"evidenceId":"artifact","version":"1","sha256":"` + digest + `"}]},"idempotencyKey":"key-1"}`
 	code, body = feedHTTPCall(t, f, "POST", "/v1/feed:append", bob, payload)
 	require.Equal(t, 403, code, string(body))
 	code, body = feedHTTPCall(t, f, "POST", "/v1/feed:append", alice, payload)
